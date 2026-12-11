@@ -8,6 +8,7 @@ __pycache__/
 *.pyc
 /conda/out/
 # large binaries: archives, profiles
+/benchmark_report_and_data.zip
 *.tar.gz
 *.tar.bz2
 *.nsys-rep

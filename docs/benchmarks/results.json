@@ -11,6 +11,26 @@
     {
       "label": "HCAR2 + Gi",
       "atoms": 217201
+    },
+    {
+      "label": "DHFR cube (AMBER)",
+      "atoms": 70700,
+      "approximateAtoms": true
+    },
+    {
+      "label": "DHFR dodecahedron (AMBER)",
+      "atoms": 62000,
+      "approximateAtoms": true
+    },
+    {
+      "label": "DHFR octahedron (AMBER)",
+      "atoms": 31000,
+      "approximateAtoms": true
+    },
+    {
+      "label": "HCAR2 receptor (CHARMM)",
+      "atoms": 67000,
+      "approximateAtoms": true
     }
   ],
   "conditions": [
@@ -171,6 +191,38 @@
           "strict": 101.3,
           "fixed": 115.3,
           "amber24": 63.1
+        }
+      }
+    },
+    {
+      "gpu": "L4",
+      "mode": "single",
+      "cutoff": 0.9,
+      "stockOpenMMVersion": "8.4",
+      "rates": {
+        "DHFR cube (AMBER)": {
+          "openmm": 355.5,
+          "openmm861": 363.2,
+          "strict": 755.0,
+          "fixed": 917.3
+        },
+        "DHFR dodecahedron (AMBER)": {
+          "openmm": 403.0,
+          "openmm861": 422.9,
+          "strict": 810.3,
+          "fixed": 962.4
+        },
+        "DHFR octahedron (AMBER)": {
+          "openmm": 664.8,
+          "openmm861": 684.4,
+          "strict": 1228.0,
+          "fixed": 1437.0
+        },
+        "HCAR2 receptor (CHARMM)": {
+          "openmm": 194.1,
+          "openmm861": 196.9,
+          "strict": 403.8,
+          "fixed": 465.9
         }
       }
     }

@@ -3,6 +3,7 @@
 const filters = document.querySelector("#benchmark-filters");
 const gpu = document.querySelector("#gpu");
 const table = document.querySelector("#benchmark-table");
+const speedupHeading = document.querySelector("#speedup-heading");
 const title = document.querySelector("#results-title");
 const context = document.querySelector("#benchmark-context");
 const status = document.querySelector("#benchmark-status");
@@ -11,6 +12,7 @@ const formatAtoms = new Intl.NumberFormat("en-US");
 
 const engines = {
   openmm: "Stock OpenMM",
+  openmm861: "Stock OpenMM 8.6.1",
   strict: "OpenVrooMM · Strict (exact)",
   fixed: "OpenVrooMM · Default (fixed interval)",
   amber24: "Amber24",
@@ -38,19 +40,21 @@ function createBar(engine, rate, scale) {
 }
 
 function renderComparison(systems, condition) {
-  const groups = systems.map(({ label, atoms }) => {
+  const groups = systems.map(({ label, atoms, approximateAtoms }) => {
     const rates = condition.rates[label] || {};
     const measured = Object.keys(engines).filter(engine => Number.isFinite(rates[engine]));
-    return { label, atoms, rates, measured };
+    return { label, atoms, approximateAtoms, rates, measured };
   }).filter(group => group.measured.length);
 
   const scale = Math.max(...groups.flatMap(({ rates, measured }) => measured.map(engine => rates[engine])));
+  const baselineLabel = ["stock OpenMM", condition.stockOpenMMVersion].filter(Boolean).join(" ");
+  speedupHeading.textContent = "Speedup vs. " + baselineLabel;
   context.textContent = [condition.gpu, condition.cutoff.toFixed(1) + " nm cutoff",
     condition.note].filter(Boolean).join(" · ");
-  status.textContent = title.textContent + ". " + context.textContent + ". Speedup relative to stock OpenMM.";
+  status.textContent = title.textContent + ". " + context.textContent + ". Speedup relative to " + baselineLabel + ".";
 
   for (const body of Array.from(table.tBodies)) body.remove();
-  for (const { label, atoms, rates, measured } of groups) {
+  for (const { label, atoms, approximateAtoms, rates, measured } of groups) {
     const stockThroughput = rates.openmm;
     const body = table.createTBody();
     const system = document.createElement("th");
@@ -60,7 +64,7 @@ function renderComparison(systems, condition) {
     system.textContent = label;
     const atomCount = document.createElement("span");
     atomCount.className = "atom-count";
-    atomCount.textContent = formatAtoms.format(atoms) + " atoms";
+    atomCount.textContent = (approximateAtoms ? "≈" : "") + formatAtoms.format(atoms) + " atoms";
     system.append(" ", atomCount);
     body.insertRow().append(system);
 
@@ -68,7 +72,9 @@ function renderComparison(systems, condition) {
       const row = body.insertRow();
       const name = document.createElement("th");
       name.scope = "row";
-      name.textContent = engines[engine];
+      name.textContent = engine === "openmm" && condition.stockOpenMMVersion
+        ? engines.openmm + " " + condition.stockOpenMMVersion
+        : engines[engine];
       row.append(name);
       row.insertCell().append(createBar(engine, rates[engine], scale));
       const speedup = row.insertCell();

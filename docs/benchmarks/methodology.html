@@ -35,6 +35,10 @@
   <p>The 0.9 nm results cover one simulation of HCAR2 or HCAR2 + Gi. The reported rates include stock OpenMM, OpenVrooMM with strict or default fixed-interval pair lists, Amber24, and Amber26. Amber26 was reported on Titan Xp for HCAR2 only. The chart uses the supplied rates to one decimal place.</p>
 </section>
 <section>
+  <h2>NVIDIA L4</h2>
+  <p>The 0.9 nm results cover AMBER DHFR in cubic, dodecahedral, and octahedral boxes, plus the CHARMM HCAR2 receptor. The supplied atom counts are approximate. Speedups use stock OpenMM 8.4 as the baseline. The stock OpenMM 8.6.1 rates are shown alongside it.</p>
+</section>
+<section>
   <h2>RTX 4090 systems and protocol</h2>
   <p>Measured on December 9, 2026 on one NVIDIA GeForce RTX 4090 with driver 620.73.04. The three CHARMM membrane systems were HCAR2 (66,696 atoms), GCGR–POPC (171,418 atoms), and HCAR2 + Gi (217,201 atoms).</p>
   <p>The RTX 4090 runs used NVT at 310 K, a 4 fs timestep with hydrogen mass repartitioning, rigid water, and mixed precision. Each simulation ran 4,000 warmup steps followed by 8,000 timed steps, with a 0.2 nm Lennard-Jones switching width.</p>

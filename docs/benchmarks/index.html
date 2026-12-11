@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Compare throughput for OpenVrooMM, stock OpenMM, Amber, and GROMACS on membrane systems across four GPUs.">
+  <meta name="description" content="Compare molecular dynamics throughput for AMBER DHFR and CHARMM membrane systems across five NVIDIA GPUs.">
   <title>Benchmark comparison · OpenVrooMM</title>
   <link rel="icon" type="image/svg+xml" href="../assets/logo/openvroomm-icon.svg">
   <link rel="stylesheet" href="../assets/site.css">
@@ -28,7 +28,7 @@
   <main id="main" class="wrap">
     <header class="page-intro">
       <h1>Benchmark comparison</h1>
-      <p>Compare OpenVrooMM, stock OpenMM, Amber, and GROMACS on membrane systems across four GPUs. Each result is for a single simulation at a 0.9 nm nonbonded cutoff. Speedups are relative to stock OpenMM.</p>
+      <p>Compare AMBER DHFR and CHARMM membrane systems across five NVIDIA GPUs. Each result is for a single simulation at a 0.9 nm nonbonded cutoff. Speedups are relative to the stock OpenMM baseline for each comparison.</p>
     </header>
 <div class="filters" id="benchmark-filters" hidden>
   <label for="gpu">GPU
@@ -43,7 +43,7 @@
   <div id="benchmark-results" hidden>
     <table class="bench-table" aria-describedby="benchmark-context" id="benchmark-table">
       <caption class="sr-only">Throughput and speedup by system and engine</caption>
-      <thead><tr><th scope="col">Engine</th><th scope="col">ns/GPU/day</th><th scope="col" class="speedup-cell">Speedup vs. stock OpenMM</th></tr></thead>
+      <thead><tr><th scope="col">Engine</th><th scope="col">ns/GPU/day</th><th scope="col" class="speedup-cell" id="speedup-heading">Speedup vs. stock OpenMM</th></tr></thead>
     </table>
   </div>
 </section>
