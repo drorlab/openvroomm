@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="An optimized nonbonded force, a fused integrator, and targeted OpenMM patches reduce the time spent on each molecular dynamics step.">
+  <title>How it works · OpenVrooMM</title>
+  <link rel="icon" type="image/svg+xml" href="assets/logo/openvroomm-icon.svg">
+  <link rel="stylesheet" href="assets/site.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="wordmark" href="./"><img src="assets/logo/openvroomm-wordmark.svg" width="292" height="41" alt="OpenVrooMM"></a>
+      <nav class="site-nav" aria-label="Main navigation">
+        <a href="getting-started.html">Get started</a>
+        <a href="usage.html">Usage</a>
+        <a href="how-it-works.html" aria-current="page">How it works</a>
+        <a href="benchmarks/">Benchmarks</a>
+        <a class="github-link" href="https://github.com/drorlab/openvroomm">
+          <img src="assets/github.svg" width="16" height="16" alt="">GitHub
+        </a>
+      </nav>
+    </div>
+  </header>
+  <main id="main" class="wrap article">
+    <header class="page-intro">
+      <h1>How it works</h1>
+      <p>OpenVrooMM accelerates OpenMM with VroommNonbondedForce, the FastLMI integrator, and patches for CUDA and constant-pressure simulations.</p>
+    </header>
+<nav class="section-nav" aria-label="On this page">
+  <a href="#nonbonded">Nonbonded force</a><a href="#integration">Integration</a><a href="#patches">OpenMM patches</a><a href="#optimizations">Optimizations</a><a href="#timeline">GPU timeline</a><a href="#attribution">Attribution</a>
+</nav>
+<section id="nonbonded">
+  <h2>VroommNonbondedForce</h2>
+  <p><code>VroommNonbondedForce</code> replaces OpenMM’s direct-space nonbonded force and PME. Its cell-sorted, two-level tile kernel evaluates Lennard-Jones and Coulomb interactions in one pass. A prolate Ewald split and custom smooth PME let reciprocal-space calculations overlap direct-space work on a second CUDA stream.</p>
+  <p>The Python package <code>vroommnb</code> converts supported OpenMM forces, including CHARMM NBFIX terms and supported alchemical interactions.</p>
+</section>
+<section id="integration">
+  <h2>FastLMI</h2>
+  <p>The fused LangevinMiddle integrator advances positions and velocities and applies SETTLE and SHAKE constraints in the same GPU kernel. It derives from the LangevinMiddle integrator in <a href="https://github.com/NVIDIA/cuPotential/tree/v0.3.5/plugins/openmm/cpp">NVIDIA’s cuPotential OpenMM plugin, v0.3.5</a>.</p>
+</section>
+<section id="patches">
+  <h2>OpenMM patches</h2>
+  <p>The patches compile runtime kernels to cubin for CUDA 12.4 on R550 drivers, parallelize Monte Carlo barostat position scaling, skip kinetic energy when evaluating barostat energies, and use a multi-block kinetic-energy reduction.</p>
+  <p>For implementation details and environment variables, see the <a href="https://github.com/drorlab/openvroomm/blob/main/ARCHITECTURE.md">architecture reference</a>.</p>
+</section>
+<section id="optimizations">
+  <h2>What makes it fast</h2>
+  <p>The README reports approximate throughput gains for individual optimizations. Some gains overlap.</p>
+  <table class="optimization-table">
+    <thead><tr><th scope="col">Optimization</th><th scope="col">Gain</th><th scope="col">What it does</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">Default pair lists</th><td>~+15% vs. strict</td><td>Rebuilds at fixed intervals chosen with the GROMACS Verlet-buffer criterion.</td></tr>
+      <tr><th scope="row">Prolate Ewald splitting and custom PME</th><td>+17%</td><td>Uses a cheaper direct-space calculation and shared-memory charge spreading.</td></tr>
+      <tr><th scope="row">Faster pair kernel</th><td>+12%</td><td>Shares data across threads and integrates Lennard-Jones switching and force accumulation in sorted order.</td></tr>
+      <tr><th scope="row">FastLMI</th><td>+5%</td><td>Fuses Langevin updates with SETTLE and SHAKE constraint solving.</td></tr>
+      <tr><th scope="row">PME on a parallel CUDA stream</th><td>+3%</td><td>Overlaps PME grid work with direct-space calculations.</td></tr>
+      <tr><th scope="row">Pair kernel tuning</th><td>+1–3%</td><td>Uses shared-memory Lennard-Jones tables and cutoff-sized spatial tiles.</td></tr>
+      <tr><th scope="row">CUDA graphs</th><td>+1%</td><td>Replays GPU kernel sequences to reduce CPU launch overhead.</td></tr>
+      <tr><th scope="row">Strict two-level pair lists</th><td>+2–7%</td><td>Prunes a wide candidate list on the GPU and rebuilds when atom motion can bring a new pair into range.</td></tr>
+      <tr><th scope="row">Cheaper pressure coupling in NPT</th><td>+7–11%</td><td>Parallelizes box rescaling and kinetic-energy reductions and skips kinetic energy when the barostat does not need it.</td></tr>
+      <tr><th scope="row">Cheaper energy calculations for ATM</th><td>~+30%</td><td>Accumulates energy per tile to reduce double-precision pairwise work.</td></tr>
+      <tr><th scope="row">Native soft-core forces for OpenFE</th><td>+18%, then +3%</td><td>Computes soft-core Lennard-Jones forces and applies alchemical parameter updates on the GPU.</td></tr>
+    </tbody>
+  </table>
+  <p>On the CHARMM HCAR2 system, combining the Lennard-Jones and Coulomb calculations with the separate OpenMM NBFIX force gave a 35% throughput gain while retaining OpenMM’s PME.</p>
+</section>
+<section id="timeline">
+  <h2>Anatomy of an NPT step</h2>
+  <p>OpenVrooMM ran the CHARMM HCAR2 membrane simulation 2.44× faster than stock OpenMM on an NVIDIA L4. The timeline shows four NPT steps for this 66,696-atom system, including a membrane barostat attempt on the first step.</p>
+  <figure class="timeline-figure">
+    <img src="md-step-anatomy.png" width="1881" height="753" alt="GPU kernel timelines for stock OpenMM and OpenVrooMM over four NPT simulation steps" loading="lazy">
+    <figcaption><a href="md-step-anatomy.png" target="_blank" rel="noopener">Open full-size image<span class="sr-only"> (opens in a new tab)</span></a></figcaption>
+  </figure>
+  <p>Inspect kernel names and durations in the <a href="md-step-anatomy.html">interactive GPU timeline</a> or view the <a href="hcar2-npt-profile-v8.svg">GPU walltime breakdown</a> from the README.</p>
+</section>
+<section id="attribution">
+  <h2>Attribution and licenses</h2>
+  <p>OpenVrooMM-authored code is MIT. Some included or derived files have separate terms, including FastLMI code derived from the Apache-2.0 cuPotential plugin. See the <a href="https://github.com/drorlab/openvroomm/blob/main/NOTICE">component-by-component license notice</a> and the <a href="https://github.com/drorlab/openvroomm#attribution-and-licenses">README attribution</a> for details.</p>
+</section>
+  </main>
+  <footer class="site-footer"><div class="wrap footer-inner"><span>OpenVrooMM · Dror Lab</span><a href="https://github.com/drorlab/openvroomm">Project repository</a></div></footer>
+</body>
+</html>

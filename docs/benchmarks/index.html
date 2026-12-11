@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Compare throughput for OpenVrooMM, stock OpenMM, Amber, and GROMACS on membrane systems across four GPUs.">
+  <title>Benchmark comparison · OpenVrooMM</title>
+  <link rel="icon" type="image/svg+xml" href="../assets/logo/openvroomm-icon.svg">
+  <link rel="stylesheet" href="../assets/site.css">
+  <script src="benchmark.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="wordmark" href="../"><img src="../assets/logo/openvroomm-wordmark.svg" width="292" height="41" alt="OpenVrooMM"></a>
+      <nav class="site-nav" aria-label="Main navigation">
+        <a href="../getting-started.html">Get started</a>
+        <a href="../usage.html">Usage</a>
+        <a href="../how-it-works.html">How it works</a>
+        <a href="../benchmarks/" aria-current="page">Benchmarks</a>
+        <a class="github-link" href="https://github.com/drorlab/openvroomm">
+          <img src="../assets/github.svg" width="16" height="16" alt="">GitHub
+        </a>
+      </nav>
+    </div>
+  </header>
+  <main id="main" class="wrap">
+    <header class="page-intro">
+      <h1>Benchmark comparison</h1>
+      <p>Compare OpenVrooMM, stock OpenMM, Amber, and GROMACS on membrane systems across four GPUs. Each result is for a single simulation at a 0.9 nm nonbonded cutoff. Speedups are relative to stock OpenMM.</p>
+    </header>
+<div class="filters" id="benchmark-filters" hidden>
+  <label for="gpu">GPU
+    <select id="gpu"></select>
+  </label>
+</div>
+<section class="bench-panel" aria-labelledby="results-title">
+  <h2 id="results-title">Single-simulation throughput</h2>
+  <p class="bench-meta" id="benchmark-context"></p>
+  <noscript><p>Enable JavaScript to use the comparison controls.</p></noscript>
+  <p class="sr-only" role="status" id="benchmark-status"></p>
+  <div id="benchmark-results" hidden>
+    <table class="bench-table" aria-describedby="benchmark-context" id="benchmark-table">
+      <caption class="sr-only">Throughput and speedup by system and engine</caption>
+      <thead><tr><th scope="col">Engine</th><th scope="col">ns/GPU/day</th><th scope="col" class="speedup-cell">Speedup vs. stock OpenMM</th></tr></thead>
+    </table>
+  </div>
+</section>
+<p class="bench-links"><a href="methodology.html">Benchmark methodology and data</a></p>
+  </main>
+  <footer class="site-footer"><div class="wrap footer-inner"><span>OpenVrooMM · Dror Lab</span><a href="https://github.com/drorlab/openvroomm">Project repository</a></div></footer>
+</body>
+</html>

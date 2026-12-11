@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="360" height="230" viewBox="0 0 360 230" role="img" aria-labelledby="title desc">
+  <title id="title">OpenVrooMM</title>
+  <desc id="desc">A Formula race car with an orange protein helix for its chassis and a beta-strand arrow for its nose. The OpenVrooMM wordmark appears below the car.</desc>
+  <rect id="background" x="0" y="0" width="360" height="230" fill="#fff4e9"/>
+  <g id="symbol" transform="translate(186 93) rotate(-16)">
+    <g id="speed-lines" fill="#dc5525">
+      <path d="M-146 -10H-93L-96 -7H-134ZM-153 1H-97L-99 4H-143ZM-133 12H-96L-99 15H-124Z"/>
+    </g>
+    <g id="suspension" fill="none" stroke="#213239" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M-57 -28L-37 -7 -63 -13M-57 28L-37 7 -63 13M65 -26L40 -6 69 -14M65 26L40 6 69 14"/>
+    </g>
+    <g id="slicks" fill="#192c32">
+      <rect x="-72" y="-41" width="32" height="19" rx="5"/><rect x="-72" y="22" width="32" height="19" rx="5"/>
+      <rect x="54" y="-37" width="27" height="16" rx="4.5"/><rect x="54" y="21" width="27" height="16" rx="4.5"/>
+    </g>
+    <g id="wings" fill="#192c32">
+      <path d="M-89 -30L-79 -30Q-76 -9 -77 0Q-76 14 -79 30H-89Q-84 0 -89 -30Z"/>
+      <path d="M-88 -32H-76V-28H-88ZM-88 28H-76V32H-88ZM-82 -3H-60V3H-82Z"/>
+      <path d="M88 -31L95 -32Q97 -16 105 -5V5Q97 16 95 32L88 31Q93 12 87 5V-5Q93 -12 88 -31Z"/>
+    </g>
+    <g id="ribbon-loops" fill="none" stroke="#d95729" stroke-width="4" stroke-linecap="round">
+      <path d="M-78 0C-75 -3 -78 -17 -72 -17"/>
+      <path d="M3 -17C7 -20 13 -19 19 -16C30 -12 33 -7 43 -5"/>
+    </g>
+    <g id="alpha-helix">
+      <path fill="#bc3e1d" d="M-70.85 17.00C-70.76 17.00 -70.48 8.90 -68.40 0.00 C-66.32 -8.90 -62.42 -17.00 -58.35 -17.00L-48.15 -17.00C-52.22 -17.00 -56.12 -8.90 -58.20 0.00 C-60.28 8.90 -60.56 17.00 -60.65 17.00Z"/>
+      <path fill="#bc3e1d" d="M-45.85 17.00C-45.76 17.00 -45.48 8.90 -43.40 0.00 C-41.32 -8.90 -37.42 -17.00 -33.35 -17.00L-23.15 -17.00C-27.22 -17.00 -31.12 -8.90 -33.20 0.00 C-35.28 8.90 -35.56 17.00 -35.65 17.00Z"/>
+      <path fill="#bc3e1d" d="M-20.85 17.00C-20.76 17.00 -20.48 8.90 -18.40 0.00 C-16.32 -8.90 -12.42 -17.00 -8.35 -17.00L1.85 -17.00C-2.22 -17.00 -6.12 -8.90 -8.20 0.00 C-10.28 8.90 -10.56 17.00 -10.65 17.00Z"/>
+      <path fill="#ff9750" d="M-83.35 -17.00C-79.28 -17.00 -75.38 -8.90 -73.30 0.00 C-71.22 8.90 -70.94 17.00 -70.85 17.00L-60.65 17.00C-60.74 17.00 -61.02 8.90 -63.10 0.00 C-65.18 -8.90 -69.08 -17.00 -73.15 -17.00Z"/>
+      <path fill="#ff9750" d="M-58.35 -17.00C-54.28 -17.00 -50.38 -8.90 -48.30 -0.00 C-46.22 8.90 -45.94 17.00 -45.85 17.00L-35.65 17.00C-35.74 17.00 -36.02 8.90 -38.10 -0.00 C-40.18 -8.90 -44.08 -17.00 -48.15 -17.00Z"/>
+      <path fill="#ff9750" d="M-33.35 -17.00C-29.28 -17.00 -25.38 -8.90 -23.30 -0.00 C-21.22 8.90 -20.94 17.00 -20.85 17.00L-10.65 17.00C-10.74 17.00 -11.02 8.90 -13.10 -0.00 C-15.18 -8.90 -19.08 -17.00 -23.15 -17.00Z"/>
+    </g>
+    <g id="cockpit">
+      <path fill="#192c32" d="M3 -8Q12 -13 23 -8Q32 -5 36 0Q30 7 17 10Q7 13 2 8Q-2 0 3 -8Z"/>
+      <path fill="#e9783c" d="M14 -6Q24 -6 30 0Q24 6 14 6Q18 3 19 0Q18 -3 14 -6Z"/>
+    </g>
+    <path id="beta-strand-nose" fill="#eb6531" d="M-4 14C7 19 20 15 36 4Q46 -3 62 -4L79 -4 79 -9 99 0 78 9 79 4H63Q49 4 39 12C22 25 6 27 -4 21Z"/>
+  </g>
+  <g id="wordmark" aria-label="OpenVrooMM" transform="translate(40 174) skewX(-6)" fill="none" stroke="#192c32" stroke-width="4.7" stroke-linejoin="round" stroke-linecap="round">
+    <path transform="translate(0 0)" d="M14 1C6 1 2 6 2 14S6 27 14 27S26 22 26 14S22 1 14 1Z"/>
+    <path transform="translate(33 0)" d="M2 35V9M2 17C2 12 5 8 11 8C17 8 20 12 20 17.5S17 27 11 27S2 23 2 18"/>
+    <path transform="translate(60 0)" d="M18.5 24C16 26.5 13 27 10 27C4 27 1 23 1 17.5S4.5 8 10.5 8S20 12 19.5 17H2"/>
+    <path transform="translate(87 0)" d="M2 27V9M2 16Q3 8 11 8Q19 8 19 16V27"/>
+    <path transform="translate(114 0)" stroke="#a4391d" d="M0 1L11 27H13L25 1"/>
+    <path transform="translate(145 0)" stroke="#a4391d" d="M1 27V9M1 18Q2 8 13 8"/>
+    <path transform="translate(164 0)" stroke="#a4391d" d="M10.5 8C4.5 8 1 12 1 17.5S4.5 27 10.5 27S20 23 20 17.5S16.5 8 10.5 8Z"/>
+    <path transform="translate(191 0)" stroke="#a4391d" d="M10.5 8C4.5 8 1 12 1 17.5S4.5 27 10.5 27S20 23 20 17.5S16.5 8 10.5 8Z"/>
+    <path transform="translate(220 0)" d="M1 27V1H2L14 17L26 1H27V27"/>
+    <path transform="translate(256 0)" d="M1 27V1H2L14 17L26 1H27V27"/>
+  </g>
+</svg>

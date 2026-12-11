@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Accelerate an existing OpenMM simulation or convert your System and integrator before creating a Context.">
+  <title>Run a simulation · OpenVrooMM</title>
+  <link rel="icon" type="image/svg+xml" href="assets/logo/openvroomm-icon.svg">
+  <link rel="stylesheet" href="assets/site.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="wordmark" href="./"><img src="assets/logo/openvroomm-wordmark.svg" width="292" height="41" alt="OpenVrooMM"></a>
+      <nav class="site-nav" aria-label="Main navigation">
+        <a href="getting-started.html">Get started</a>
+        <a href="usage.html" aria-current="page">Usage</a>
+        <a href="how-it-works.html">How it works</a>
+        <a href="benchmarks/">Benchmarks</a>
+        <a class="github-link" href="https://github.com/drorlab/openvroomm">
+          <img src="assets/github.svg" width="16" height="16" alt="">GitHub
+        </a>
+      </nav>
+    </div>
+  </header>
+  <main id="main" class="wrap article">
+    <header class="page-intro">
+      <h1>Run a simulation</h1>
+      <p>Accelerate an existing OpenMM simulation or convert its System and integrator before creating a Simulation.</p>
+    </header>
+<nav class="section-nav" aria-label="On this page">
+  <a href="#convert">Convert a simulation</a><a href="#pair-lists">Pair lists</a><a href="#free-energy">Free energy</a><a href="#limits">Accuracy and limits</a><a href="#commands">Command reference</a>
+</nav>
+<section id="convert">
+  <h2>Convert an OpenMM simulation</h2>
+  <p>Use <code>vroommnb.check(system)</code> to inspect which forces OpenVrooMM can convert. Use <code>accelerate_simulation()</code> to carry the positions, velocities, box vectors, parameters, and reporters into a new accelerated <code>Simulation</code>.</p>
+  <pre class="terminal"><code><span class="code-prompt" aria-hidden="true" data-prompt="&gt;&gt;&gt;"></span><span class="code-keyword">import</span> vroommnb
+
+<span class="code-prompt" aria-hidden="true" data-prompt="&gt;&gt;&gt;"></span><span class="code-command">print</span>(vroommnb.<span class="code-command">check</span>(simulation.system))
+<span class="code-prompt" aria-hidden="true" data-prompt="&gt;&gt;&gt;"></span>simulation = vroommnb.<span class="code-command">accelerate_simulation</span>(simulation)</code></pre>
+  <p>If you are still building the simulation, pass the <code>System</code>, integrator, and a state with positions and the box.</p>
+  <pre class="terminal"><code><span class="code-comment"># Convert the system before creating the Simulation.</span>
+<span class="code-prompt" aria-hidden="true" data-prompt="&gt;&gt;&gt;"></span>system, integrator = vroommnb.<span class="code-command">accelerate</span>(system, integrator, box=state)</code></pre>
+  <ul>
+    <li>Combines the <code>NonbondedForce</code> and supported Lennard-Jones interactions, including CHARMM NBFIX tables, 12–6 custom nonbonded forces, and AMBER-style Lennard-Jones, into one <code>VroommNonbondedForce</code> with prolate PME.</li>
+    <li>Folds 1–4 Lennard-Jones <code>CustomBondForce</code> terms into the nonbonded exceptions and replaces a <code>LangevinMiddleIntegrator</code> with FastLMI. Other integrators pass through with a warning.</li>
+    <li>Preserves bonded forces, CMAP, and barostats. The existing-simulation wrapper also carries over reporters.</li>
+  </ul>
+  <p>OpenVrooMM emits a <code>vroommnb.PerformanceWarning</code> for settings that can reduce performance, such as more than 64 Lennard-Jones types or a custom nonbonded force left in OpenMM. Set <code>verbose=True</code> to print the full conversion report.</p>
+  <p>The <a href="./#first-run">bundled <code>simulate_pdb.py</code> example</a> runs 10,000 steps at a 4 fs timestep. The <a href="https://github.com/drorlab/openvroomm#use">complete example in the README</a> shows the same timestep with explicit CUDA mixed-precision setup.</p>
+</section>
+<section id="pair-lists">
+  <h2>Choose a pair-list mode</h2>
+  <p><strong>Default pair lists</strong> rebuild at fixed intervals chosen with the GROMACS Verlet-buffer criterion, using a tolerance of 0.005 kJ/mol/ps per atom. In the project’s tests, default lists ran about 15% faster than strict lists. Missed-pair force errors stayed at the floating-point noise floor and energy drift stayed below the tolerance.</p>
+  <p>Automatic selection uses positions, a <code>LangevinMiddleIntegrator</code>, and prolate PME. Pass positions with <code>box=state</code> or <code>positions=</code>. When positions are missing, OpenVrooMM falls back to strict pair lists and emits a warning if the other prerequisites are met.</p>
+  <p>The first conversion for a system can spend 1–3 minutes of CPU time choosing intervals. OpenVrooMM prints the settings and caches them in <code>~/.cache/openvroomm/pairlists</code> by system, temperature, timestep, and tolerance. Set <code>VROOMMNB_LIST_CACHE=0</code> to turn off the cache. The chosen settings are stored on the force and serialized with the System.</p>
+  <p><strong>Strict pair lists</strong> refresh when atom motion could bring a missed pair inside the cutoff, so every pair inside the cutoff is included. With the v1.2 wheel, select strict mode with <code>list_tolerance=None</code>.</p>
+  <pre class="terminal"><code><span class="code-prompt" aria-hidden="true" data-prompt="&gt;&gt;&gt;"></span>system, integrator = vroommnb.<span class="code-command">accelerate</span>(
+<span class="code-prompt" aria-hidden="true" data-prompt="..."></span>    system, integrator, box=state, list_tolerance=<span class="code-keyword">None</span>
+<span class="code-prompt" aria-hidden="true" data-prompt="..."></span>)</code></pre>
+  <p>Current source builds also accept <code>list_tolerance="strict"</code> for the same mode. See the <a href="#commands">command reference</a> for the full set of pair-list options.</p>
+</section>
+<section id="free-energy">
+  <h2>Free-energy workflows</h2>
+  <ul>
+    <li><strong>OpenFE.</strong> Run <code>import vroommnb.openfe</code> followed by <code>vroommnb.openfe.enable()</code>, or run <code>VROOMMNB_OPENFE=1 openfe quickrun ...</code>. OpenFE’s <code>RelativeHybridTopologyProtocol</code> runs with the accelerated System and FastLMI.</li>
+    <li><strong>ATM.</strong> AToM-OpenMM’s ATMForce picks up the accelerated nonbonded force. Set <code>INTEGRATOR = langevinmiddle</code> in the AToM control file to use FastLMI.</li>
+    <li><strong>Alchemical charges.</strong> The GPU evaluates <code>NonbondedForce</code> particle and exception charge offsets and applies lambda updates.</li>
+    <li><strong>Soft-core Lennard-Jones.</strong> OpenVrooMM evaluates two common Beutler forms and OpenFE’s hybrid-topology soft-core potential. Other soft-core forms run in OpenMM.</li>
+  </ul>
+</section>
+<section id="limits">
+  <h2>Accuracy and limits</h2>
+  <ul>
+    <li><strong>Absolute energies.</strong> Prolate splitting can shift absolute energies by a few kJ/mol relative to stock PME. Compare relative quantities.</li>
+    <li><strong>Validation.</strong> Forces agreed with stock PME to the same tolerance as stock OpenMM. The project checked NVE drift, NPT densities, and free-energy perturbation results against stock OpenMM. OpenMM’s test suite passed on the patched build.</li>
+    <li><strong>Periodic boxes.</strong> Use a box at least three nonbonded cutoffs wide, either rectangular or triclinic in OpenMM’s reduced form.</li>
+    <li><strong>Force support.</strong> LJ-PME, sigma and epsilon parameter offsets, and <code>dU/dlambda</code> derivatives are unsupported. Virtual sites and Drude particles are untested. OpenVrooMM supports up to 256 Lennard-Jones types and uses a slower kernel above 64.</li>
+    <li><strong>Minimization.</strong> Minimize raw structures with stock OpenMM before acceleration. OpenVrooMM caps Lennard-Jones energies far above equilibrated values, which weakens the forces that resolve severe clashes.</li>
+    <li><strong>Reproducibility.</strong> Floating-point atomic operations and atom sorting can cause trajectories to diverge after a few hundred steps. Energies can vary by about 0.01–0.03 kJ/mol between evaluations.</li>
+    <li><strong>Saved Systems.</strong> Import <code>vroommnb</code> before deserializing a System or reading OpenFE storage that contains a <code>VroommNonbondedForce</code>.</li>
+  </ul>
+</section>
+<section id="commands">
+  <h2>Command reference</h2>
+  <h3><code>vroommnb.check(system)</code></h3>
+  <p>Preview the conversion without modifying the system. Print the returned report to see which interactions OpenVrooMM can convert and what problems it found. In a script, use <code>report.ok</code> to check the result.</p>
+  <h3><code>vroommnb.accelerate_simulation(simulation, **options)</code></h3>
+  <p>Pass an existing OpenMM <code>Simulation</code> and continue the run with the returned CUDA simulation. It carries over positions, velocities, box vectors, matching global parameters, reporters, time, and step count. The wrapper supplies <code>system</code>, <code>integrator</code>, and <code>box</code> from the simulation. Pass any of the remaining <a href="#accelerate">acceleration options</a> by keyword.</p>
+  <h3 id="accelerate"><code>vroommnb.accelerate(system, integrator=None, **options)</code></h3>
+  <p>Pass an OpenMM <code>System</code> before creating a <code>Simulation</code>. The call converts supported forces in place and returns <code>(system, integrator)</code>. Use the returned integrator when building the simulation.</p>
+  <h4>Conversion options</h4>
+  <dl class="option-reference">
+    <dt><code>integrator</code> <span>Default <code>None</code></span></dt>
+    <dd><p>Selects the integrator to return with the converted system. Omit it to receive <code>(system, None)</code>. Pass a <code>LangevinMiddleIntegrator</code> to use its FastLMI equivalent when available. Other integrators pass through.</p></dd>
+    <dt><code>box</code> <span>Default <code>None</code></span></dt>
+    <dd><p>Sets the periodic box used to size the prolate PME grid. The default uses the system’s box vectors. Supply three box vectors in nm or an OpenMM <code>State</code> to use a different box.</p></dd>
+    <dt><code>positions</code> <span>Default <code>None</code></span></dt>
+    <dd><p>Supplies particle coordinates for pair-list selection. By default, OpenVrooMM takes them from <code>box</code> if it is a state containing positions. Pass coordinates in nm to supply them directly.</p></dd>
+    <dt><code>fold_14</code> <span>Default <code>True</code></span></dt>
+    <dd><p>Folds supported 1–4 Lennard-Jones bond forces into nonbonded exceptions. Set to <code>False</code> to keep those bond forces separate.</p></dd>
+    <dt><code>prolate</code> <span>Default <code>True</code></span></dt>
+    <dd><p>Uses prolate splitting and OpenVrooMM’s PME grid for electrostatics. Set to <code>False</code> to use erfc in direct space and OpenMM for reciprocal space.</p></dd>
+    <dt><code>skip_rigid_water</code> <span>Default <code>None</code></span></dt>
+    <dd><p>Controls whether to skip eligible exception corrections within rigid water molecules. The default keeps the corrections unless <code>VROOMMNB_SKIP_RIGID_WATER=1</code>. Set to <code>True</code> for the dynamics-only shortcut or <code>False</code> to keep the corrections for minimization and force measurements.</p></dd>
+    <dt><code>verbose</code> <span>Default <code>False</code></span></dt>
+    <dd><p>Prints the compatibility report before conversion when set to <code>True</code>. The default skips the report.</p></dd>
+    <dt><code>column_width</code> <span>Default <code>0</code></span></dt>
+    <dd><p>Sets the width in nm of the columns CUDA uses to sort atoms. Zero selects the width automatically from the cutoff. Pass a positive width for either electrostatics mode. <code>VROOMMNB_COLUMN_WIDTH</code> overrides this setting.</p></dd>
+  </dl>
+  <h4>Pair lists</h4>
+  <dl class="option-reference">
+    <dt><code>list_tolerance</code> <span>Default <code>"auto"</code></span></dt>
+    <dd><p>Controls the drift tolerance used to choose pair-list rebuild intervals. Automatic selection targets 0.005 kJ/mol/ps per atom when positions, a <code>LangevinMiddleIntegrator</code>, and <code>prolate=True</code> are available. Otherwise it uses strict lists.</p><p>Pass a numeric tolerance in the same units to select intervals with all three inputs. Use <code>None</code> for strict lists in the v1.2 wheel or current source. Current source also accepts <code>"strict"</code>.</p></dd>
+    <dt><code>pair_lists</code> <span>Default <code>None</code></span></dt>
+    <dd><p>Overrides automatic interval selection. The default follows <code>list_tolerance</code>. Pass <code>"exact"</code> for strict lists (current source also accepts <code>"strict"</code>), or reuse the dictionary printed by a previous conversion.</p><p>The dictionary requires both buffer widths in nm (<code>0 &lt; prune_buffer &lt;= skin</code>) and both intervals in whole steps (<code>1 &lt;= prune_every &lt;= rebuild_every</code>). The outer list uses <code>skin</code> and <code>rebuild_every</code>. The inner list uses <code>prune_buffer</code> and <code>prune_every</code>.</p></dd>
+  </dl>
+  <h4>Prolate PME options</h4>
+  <p>These keywords apply when <code>prolate=True</code>.</p>
+  <dl class="option-reference">
+    <dt><code>c</code> <span>Default <code>10.0</code></span></dt>
+    <dd><p>Sets the dimensionless shape parameter of the prolate function used to split the Coulomb interaction.</p></dd>
+    <dt><code>order</code> <span>Default <code>5</code></span></dt>
+    <dd><p>Sets the B-spline interpolation order on the PME grid. Choose 4, 5, or 6. This choice also determines the defaults for <code>spacing</code> and <code>influence</code>.</p></dd>
+    <dt><code>spacing</code> <span>Default <code>None</code></span></dt>
+    <dd><p>Sets the target PME grid spacing in nm. The default is cutoff/5 at order 5, cutoff/6 at order 4, and cutoff/4 at order 6. Pass a positive spacing to override it.</p></dd>
+    <dt><code>influence</code> <span>Default <code>None</code></span></dt>
+    <dd><p>Selects the reciprocal-space influence function. At order 5, the required value is <code>"averaged"</code>. Orders 4 and 6 default to <code>"spme"</code> and also accept <code>"averaged"</code>.</p></dd>
+    <dt><code>poly_terms</code> <span>Default <code>8</code></span></dt>
+    <dd><p>Sets the number of polynomial terms used to approximate the real-space kernel. Eight is the maximum. The converter checks that the expansion meets its energy and force accuracy thresholds.</p></dd>
+  </dl>
+  <p>For process-wide settings, including the pair-list cache, CUDA kernel tuning, FastLMI, and diagnostics, see the <a href="https://github.com/drorlab/openvroomm/blob/main/ARCHITECTURE.md#environment-variables">environment variable reference</a>.</p>
+</section>
+  </main>
+  <footer class="site-footer"><div class="wrap footer-inner"><span>OpenVrooMM · Dror Lab</span><a href="https://github.com/drorlab/openvroomm">Project repository</a></div></footer>
+</body>
+</html>

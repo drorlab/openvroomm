@@ -1,0 +1,1 @@
+import os; os.environ.get('VROOMMNB_OPENFE', '0') == '1' and __import__('vroommnb.openfe').openfe._autoload()

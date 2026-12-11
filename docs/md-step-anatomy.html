@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Anatomy of an NPT MD Step</title>
+<style>
+/* Layout: one narrow reading column; the two GPU traces run full column width on a shared microsecond axis. */
+:root {
+  --bg: #f5f6f8; --panel: #ffffff; --fg: #15181d; --muted: #5a6170; --faint: #8a91a0; --rule: #dcdfe5; --grid: #eceef2;
+  --c-pair: #2a78d6; --c-list: #eb6834; --c-pme: #1baf7a; --c-integrate: #eda100; --c-bonded: #e87ba4; --c-buffers: #9aa0a9;
+  --c-idle: #c7ccd4; --gain: #1f6f43;
+  --f-display: "Archivo", "Helvetica Neue", Arial, sans-serif;
+  --f-body: "IBM Plex Sans", "Helvetica Neue", Arial, sans-serif;
+  --f-mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #111318; --panel: #181b21; --fg: #e9ebef; --muted: #a6adba; --faint: #7d8492; --rule: #2c313a; --grid: #22262e;
+  --c-pair: #3987e5; --c-list: #d95926; --c-pme: #199e70; --c-integrate: #c98500; --c-bonded: #d55181; --c-buffers: #6b717c;
+  --c-idle: #4a505b; --gain: #5fc48d; color-scheme: dark } }
+:root[data-theme="dark"] {
+  --bg: #111318; --panel: #181b21; --fg: #e9ebef; --muted: #a6adba; --faint: #7d8492; --rule: #2c313a; --grid: #22262e;
+  --c-pair: #3987e5; --c-list: #d95926; --c-pme: #199e70; --c-integrate: #c98500; --c-bonded: #d55181; --c-buffers: #6b717c;
+  --c-idle: #4a505b; --gain: #5fc48d; color-scheme: dark }
+*, *::before, *::after { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font-family: var(--f-body); font-size: 15px; line-height: 1.55; }
+.wrap { max-width: 980px; margin: 0 auto; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); padding-block: 40px 64px; display: grid; gap: 40px; }
+h1, h2 { font-family: var(--f-display); text-wrap: balance; margin: 0; letter-spacing: -0.01em; }
+h1 { font-size: clamp(28px, 5vw, 42px); font-weight: 800; line-height: 1.1; }
+h2 { font-size: 21px; font-weight: 700; }
+p { margin: 0; max-width: 68ch; }
+.lede { color: var(--muted); font-size: 16px; margin-top: 10px; }
+.eyebrow { font-family: var(--f-mono); font-size: 12px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--faint); }
+.mono { font-family: var(--f-mono); font-variant-numeric: tabular-nums; }
+section { display: grid; gap: 14px; min-width: 0; }
+.controls { display: flex; flex-wrap: wrap; gap: 10px 22px; align-items: center; }
+.seg { display: inline-flex; border: 1px solid var(--rule); border-radius: 8px; overflow: hidden; background: var(--panel); }
+.seg button { font: 500 13px var(--f-body); color: var(--muted); background: none; border: 0; padding: 7px 12px; cursor: pointer; }
+.seg button + button { border-left: 1px solid var(--rule); }
+.seg button[aria-pressed="true"] { background: var(--fg); color: var(--bg); }
+.seg button:focus-visible, .rowbtn:focus-visible { outline: 2px solid var(--c-pair); outline-offset: 2px; }
+.ctl-label { font-size: 12px; color: var(--faint); margin-right: 8px; }
+.internal { font-size: 13px; color: var(--muted); border-left: 3px solid var(--c-list); padding: 4px 0 4px 10px; margin: 12px 0 0; max-width: 760px; }
+.headline { display: flex; flex-wrap: wrap; gap: 8px 36px; align-items: baseline; }
+.big { font-family: var(--f-display); font-weight: 800; font-size: 44px; line-height: 1; font-variant-numeric: tabular-nums; }
+.big small { font-size: 18px; font-weight: 700; color: var(--muted); margin-left: 4px; }
+.headline .k { font-size: 13px; color: var(--muted); }
+.trace { background: var(--panel); border: 1px solid var(--rule); border-radius: 10px; padding: 14px 14px 8px; overflow-x: auto; }
+.trace svg { display: block; width: 100%; min-width: 620px; height: auto; }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 13px; color: var(--muted); }
+.legend span { display: inline-flex; align-items: center; gap: 7px; }
+.sw { width: 12px; height: 12px; border-radius: 3px; display: inline-block; }
+.sw.idle { background: repeating-linear-gradient(135deg, var(--c-idle) 0 2px, transparent 2px 5px); border: 1px solid var(--c-idle); }
+.note { font-size: 13px; color: var(--muted); }
+.tip { position: fixed; pointer-events: none; z-index: 20; background: var(--fg); color: var(--bg); font-size: 12.5px; line-height: 1.4; padding: 7px 9px; border-radius: 6px; max-width: 280px; box-shadow: 0 4px 14px rgb(0 0 0 / 0.18); }
+.tip b { font-family: var(--f-mono); font-weight: 500; }
+.kern[hidden] { display: none; }
+.tablewrap { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font-size: 14px; }
+th { text-align: left; font: 500 12px var(--f-body); color: var(--faint); text-transform: uppercase; letter-spacing: 0.05em; padding: 6px 10px; border-bottom: 1px solid var(--rule); white-space: nowrap; }
+td { padding: 12px 10px; border-bottom: 1px solid var(--rule); vertical-align: top; }
+td.num, th.num { text-align: right; font-family: var(--f-mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+td.gain { color: var(--gain); font-weight: 600; }
+.catname { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; white-space: nowrap; }
+.why { color: var(--muted); font-size: 13.5px; margin-top: 4px; max-width: 60ch; }
+.rowbtn { font: inherit; background: none; border: 0; color: var(--c-pair); cursor: pointer; padding: 0; font-size: 13px; margin-top: 6px; }
+.kern { margin-top: 8px; font-family: var(--f-mono); font-size: 12.5px; color: var(--muted); display: grid; grid-template-columns: 1fr auto auto; gap: 2px 18px; max-width: 560px; }
+.kern .h { color: var(--faint); }
+.minibars { display: grid; gap: 10px; }
+.mb-row { display: grid; grid-template-columns: 130px 1fr 64px; gap: 12px; align-items: center; font-size: 13px; }
+.mb-bar { display: flex; height: 22px; gap: 2px; }
+.mb-bar div { height: 100%; }
+.mb-bar div:first-child { border-radius: 4px 0 0 4px; } .mb-bar div:last-child { border-radius: 0 4px 4px 0; }
+footer { font-size: 12.5px; color: var(--faint); display: grid; gap: 6px; }
+@media (max-width: 560px) { .mb-row { grid-template-columns: 84px 1fr 54px; } .big { font-size: 36px; } }
+@media (prefers-reduced-motion: no-preference) { .tl-rect { transition: opacity .12s; } }
+</style>
+</head>
+<body>
+
+<div class="wrap">
+  <header>
+    <h1>Anatomy of an NPT MD Step</h1>
+    <p class="lede">GPU walltime for stock OpenMM and OpenVrooMM on the CHARMM HCAR2 membrane system, measured on an NVIDIA L4.</p>
+  </header>
+
+  <section aria-label="Throughput"><div class="headline" id="headline"></div></section>
+
+  <section>
+    <h2>Four steps, kernel by kernel</h2>
+    <div class="legend" id="legend"></div>
+    <div class="trace"><svg id="tl" role="img" aria-label="Kernel timelines"></svg></div>
+    <p class="note">The first step includes a membrane barostat attempt. Langevin thermostat and integration work runs every step. Each row is a CUDA stream. Hover or tap a block to inspect it.</p>
+  </section>
+
+  <section>
+    <h2>Where one step's time goes</h2>
+    <div class="minibars" id="bars"></div>
+    <p class="note">GPU walltime per NPT step, averaged over 1,000 profiled steps. Overlapping kernel time is split between those kernels so each bar adds up to the step time. See the <a href="hcar2-npt-profile-v8.svg">walltime breakdown in the README</a>.</p>
+  </section>
+
+  <section>
+    <h2>What changed, and what it saved</h2>
+    <div class="tablewrap"><table id="attr"></table></div>
+  </section>
+
+    <footer id="foot"></footer>
+</div>
+<div class="tip" id="tip" hidden></div>
+
+<script>
+const DATA = {"systems": {"hcar2": {"label": "CHARMM HCAR2 membrane · 67k atoms", "stock": {"steps": 1000, "wall_us": 1814.7788019999998, "busy_us": 1739.208952, "cats": {"integrate": 223.47869700000112, "buffers": 5.082076000000045, "list": 290.05535200000014, "pme": 323.32450900000043, "bonded": 133.206804, "pair": 1064.0330420000005, "barostat": 10.521348000000001}, "wall": {"idle": 75.56985000000181, "integrate": 223.47869700000112, "buffers": 5.082076000000045, "list": 205.2393700000035, "pme": 168.07807100000292, "bonded": 92.24965100000009, "pair": 1034.5597389999984, "barostat": 10.521348000000001}, "kernels": {"computeNonbonded": 1064.03, "findBlocksWithInteractions": 172.19, "gridSpreadCharge": 148.71, "computeBondedForces": 133.21, "sortShortList2": 74.77, "gridInterpolateForce": 68.32, "applyShakeToVelocities": 48.06, "applyShakeToPositions": 43.99, "applySettleToPositions": 40.46, "regular_fft": 38.42, "findBlockBounds": 24.61, "applySettleToVelocities": 23.62, "integrateLangevinMiddlePart3": 19.92, "integrateLangevinMiddlePart2": 15.96, "sortBuckets": 12.67, "computeSortKeys": 11.52, "reciprocalConvolution": 10.83, "computeRange": 10.71, "scalePositions": 10.52, "regular_fft_r2c": 10.41, "regular_fft_c2r": 9.58, "calcCenterOfMassMomentum": 8.82, "assignElementsToBuckets": 8.02, "removeCenterOfMassMomentum": 7.29, "integrateLangevinMiddlePart1": 7.05, "sortBoxData": 6.97, "computeKineticEnergy": 6.75, "clearThreeBuffers": 4.89, "copyDataToBuckets": 2.03, "findAtomGridIndex": 1.57, "generateRandomNumbers": 1.56, "computeBucketPositions": 1.55, "gridEvaluateEnergy": 0.54, "reduceEnergy": 0.12, "addEnergy": 0.04, "copyFloatBuffer": 0.03}, "stepEnds": [9343.7, 10892.0, 12448.6, 14355.7], "timeline": [{"n": "calcCenterOfMassMomentum", "c": "integrate", "s": 0.83, "d": 8.86, "lane": 0}, {"n": "removeCenterOfMassMomentum", "c": "integrate", "s": 10.46, "d": 7.3, "lane": 0}, {"n": "clearThreeBuffers", "c": "buffers", "s": 18.56, "d": 4.8, "lane": 0}, {"n": "findAtomGridIndex", "c": "pme", "s": 24.19, "d": 3.04, "lane": 1}, {"n": "findBlockBounds", "c": "list", "s": 25.98, "d": 10.24, "lane": 0}, {"n": "computeRange", "c": "pme", "s": 28.03, "d": 20.93, "lane": 1}, {"n": "computeSortKeys", "c": "list", "s": 37.09, "d": 2.85, "lane": 0}, {"n": "sortShortList2", "c": "list", "s": 40.8, "d": 59.2, "lane": 0}, {"n": "assignElementsToBuckets", "c": "pme", "s": 49.89, "d": 15.65, "lane": 1}, {"n": "computeBucketPositions", "c": "pme", "s": 66.37, "d": 2.98, "lane": 1}, {"n": "copyDataToBuckets", "c": "pme", "s": 70.21, "d": 3.94, "lane": 1}, {"n": "sortBuckets", "c": "pme", "s": 74.94, "d": 23.36, "lane": 1}, {"n": "gridSpreadCharge", "c": "pme", "s": 99.2, "d": 200.22, "lane": 1}, {"n": "sortBoxData", "c": "list", "s": 105.53, "d": 8.93, "lane": 0}, {"n": "findBlocksWithInteractions", "c": "list", "s": 115.3, "d": 5.15, "lane": 0}, {"n": "computeBondedForces", "c": "bonded", "s": 129.73, "d": 177.79, "lane": 0}, {"n": "regular_fft_r2c", "c": "pme", "s": 300.29, "d": 5.15, "lane": 1}, {"n": "regular_fft", "c": "pme", "s": 306.3, "d": 5.5, "lane": 1}, {"n": "computeNonbonded", "c": "pair", "s": 308.45, "d": 1262.55, "lane": 0}, {"n": "regular_fft", "c": "pme", "s": 312.64, "d": 13.63, "lane": 1}, {"n": "gridEvaluateEnergy", "c": "pme", "s": 327.17, "d": 50.05, "lane": 1}, {"n": "reciprocalConvolution", "c": "pme", "s": 377.98, "d": 7.39, "lane": 1}, {"n": "regular_fft", "c": "pme", "s": 386.17, "d": 25.7, "lane": 1}, {"n": "regular_fft", "c": "pme", "s": 412.64, "d": 27.01, "lane": 1}, {"n": "regular_fft_c2r", "c": "pme", "s": 440.57, "d": 32.29, "lane": 1}, {"n": "gridInterpolateForce", "c": "pme", "s": 473.76, "d": 75.36, "lane": 1}, {"n": "addEnergy", "c": "buffers", "s": 1572.06, "d": 1.98, "lane": 0}, {"n": "reduceEnergy", "c": "buffers", "s": 1574.87, "d": 5.63, "lane": 0}, {"n": "computeKineticEnergy", "c": "integrate", "s": 1602.2, "d": 320.89, "lane": 0}, {"n": "copyFloatBuffer", "c": "buffers", "s": 3499.4, "d": 3.01, "lane": 0}, {"n": "scalePositions", "c": "barostat", "s": 4157.77, "d": 1045.24, "lane": 0}, {"n": "clearThreeBuffers", "c": "buffers", "s": 5203.81, "d": 4.83, "lane": 0}, {"n": "findBlockBounds", "c": "list", "s": 5210.95, "d": 33.79, "lane": 0}, {"n": "gridSpreadCharge", "c": "pme", "s": 5212.03, "d": 115.71, "lane": 1}, {"n": "computeSortKeys", "c": "list", "s": 5245.54, "d": 19.71, "lane": 0}, {"n": "sortShortList2", "c": "list", "s": 5266.08, "d": 90.4, "lane": 0}, {"n": "regular_fft_r2c", "c": "pme", "s": 5328.51, "d": 5.31, "lane": 1}, {"n": "regular_fft", "c": "pme", "s": 5334.62, "d": 4.86, "lane": 1}, {"n": "regular_fft", "c": "pme", "s": 5340.39, "d": 4.8, "lane": 1}, {"n": "gridEvaluateEnergy", "c": "pme", "s": 5345.95, "d": 5.5, "lane": 1}, {"n": "reciprocalConvolution", "c": "pme", "s": 5352.26, "d": 3.33, "lane": 1}, {"n": "regular_fft", "c": "pme", "s": 5356.48, "d": 4.77, "lane": 1}, {"n": "sortBoxData", "c": "list", "s": 5360.06, "d": 4.0, "lane": 0}, {"n": "regular_fft", "c": "pme", "s": 5362.08, "d": 5.92, "lane": 1}, {"n": "findBlocksWithInteractions", "c": "list", "s": 5364.83, "d": 366.88, "lane": 0}, {"n": "regular_fft_c2r", "c": "pme", "s": 5588.16, "d": 20.83, "lane": 1}, {"n": "gridInterpolateForce", "c": "pme", "s": 5609.76, "d": 67.01, "lane": 1}, {"n": "computeBondedForces", "c": "bonded", "s": 5742.69, "d": 100.67, "lane": 0}, {"n": "computeNonbonded", "c": "pair", "s": 5844.19, "d": 1003.64, "lane": 0}, {"n": "addEnergy", "c": "buffers", "s": 6848.66, "d": 1.98, "lane": 0}, {"n": "reduceEnergy", "c": "buffers", "s": 6851.45, "d": 5.63, "lane": 0}, {"n": "computeKineticEnergy", "c": "integrate", "s": 6879.19, "d": 321.63, "lane": 0}, {"n": "clearThreeBuffers", "c": "buffers", "s": 7458.9, "d": 4.8, "lane": 0}, {"n": "findBlockBounds", "c": "list", "s": 7471.54, "d": 9.6, "lane": 0}, {"n": "computeSortKeys", "c": "list", "s": 7482.01, "d": 2.82, "lane": 0}, {"n": "sortShortList2", "c": "list", "s": 7485.72, "d": 40.64, "lane": 0}, {"n": "findAtomGridIndex", "c": "pme", "s": 7515.99, "d": 2.98, "lane": 1}, {"n": "computeRange", "c": "pme", "s": 7521.01, "d": 24.9, "lane": 1}, {"n": "sortBoxData", "c": "list", "s": 7529.43, "d": 3.71, "lane": 0}, {"n": "findBlocksWithInteractions", "c": "list", "s": 7534.01, "d": 402.52, "lane": 0}, {"n": "assignElementsToBuckets", "c": "pme", "s": 7760.18, "d": 17.5, "lane": 1}, {"n": "computeBucketPositions", "c": "pme", "s": 7778.55, "d": 5.89, "lane": 1}, {"n": "copyDataToBuckets", "c": "pme", "s": 7785.33, "d": 6.94, "lane": 1}, {"n": "sortBuckets", "c": "pme", "s": 7793.17, "d": 73.82, "lane": 1}, {"n": "gridSpreadCharge", "c": "pme", "s": 7867.86, "d": 191.2, "lane": 1}, {"n": "computeBondedForces", "c": "bonded", "s": 7943.7, "d": 163.52, "lane": 0}, {"n": "regular_fft_r2c", "c": "pme", "s": 8059.99, "d": 5.79, "lane": 1}, {"n": "regular_fft", "c": "pme", "s": 8066.64, "d": 5.12, "lane": 1}, {"n": "regular_fft", "c": "pme", "s": 8072.56, "d": 4.86, "lane": 1}, {"n": "reciprocalConvolution", "c": "pme", "s": 8078.32, "d": 3.62, "lane": 1}, {"n": "regular_fft", "c": "pme", "s": 8082.77, "d": 4.96, "lane": 1}, {"n": "regular_fft", "c": "pme", "s": 8088.56, "d": 5.06, "lane": 1}, {"n": "regular_fft_c2r", "c": "pme", "s": 8094.35, "d": 5.41, "lane": 1}, {"n": "gridInterpolateForce", "c": "pme", "s": 8100.66, "d": 31.84, "lane": 1}, {"n": "computeNonbonded", "c": "pair", "s": 8108.11, "d": 1028.76, "lane": 0}, {"n": "integrateLangevinMiddlePart1", "c": "integrate", "s": 9137.9, "d": 6.91, "lane": 0}, {"n": "applySettleToVelocities", "c": "integrate", "s": 9145.71, "d": 24.61, "lane": 0}, {"n": "applyShakeToVelocities", "c": "integrate", "s": 9171.15, "d": 47.74, "lane": 0}, {"n": "integrateLangevinMiddlePart2", "c": "integrate", "s": 9219.75, "d": 16.0, "lane": 0}, {"n": "applySettleToPositions", "c": "integrate", "s": 9236.59, "d": 41.57, "lane": 0}, {"n": "applyShakeToPositions", "c": "integrate", "s": 9278.99, "d": 44.06, "lane": 0}, {"n": "integrateLangevinMiddlePart3", "c": "integrate", "s": 9323.82, "d": 19.9, "lane": 0}, {"n": "calcCenterOfMassMomentum", "c": "integrate", "s": 9344.62, "d": 8.8, "lane": 0}, {"n": "removeCenterOfMassMomentum", "c": "integrate", "s": 9354.22, "d": 7.3, "lane": 0}, {"n": "clearThreeBuffers", "c": "buffers", "s": 9362.35, "d": 4.8, "lane": 0}, {"n": "findBlockBounds", "c": "list", "s": 9369.26, "d": 33.38, "lane": 0}, {"n": "gridSpreadCharge", "c": "pme", "s": 9370.28, "d": 116.54, "lane": 1}, {"n": "computeSortKeys", "c": "list", "s": 9403.5, "d": 19.49, "lane": 0}, {"n": "sortShortList2", "c": "list", "s": 9423.91, "d": 92.09, "lane": 0}, {"n": "regular_fft_r2c", "c": "pme", "s": 9487.59, "d": 5.38, "lane": 1}, {"n": "regular_fft", "c": "pme", "s": 9493.74, "d": 4.93, "lane": 1}, {"n": "regular_fft", "c": "pme", "s": 9499.53, "d": 4.83, "lane": 1}, {"n": "reciprocalConvolution", "c": "pme", "s": 9505.13, "d": 3.42, "lane": 1}, {"n": "regular_fft", "c": "pme", "s": 9509.42, "d": 4.61, "lane": 1}, {"n": "regular_fft", "c": "pme", "s": 9514.86, "d": 5.09, "lane": 1}, {"n": "sortBoxData", "c": "list", "s": 9520.58, "d": 4.58, "lane": 0}, {"n": "regular_fft_c2r", "c": "pme", "s": 9521.16, "d": 6.24, "lane": 1}, {"n": "findBlocksWithInteractions", "c": "list", "s": 9525.96, "d": 1.98, "lane": 0}, {"n": "gridInterpolateForce", "c": "pme", "s": 9529.0, "d": 109.73, "lane": 1}, {"n": "computeBondedForces", "c": "bonded", "s": 9535.15, "d": 120.26, "lane": 0}, {"n": "computeNonbonded", "c": "pair", "s": 9656.2, "d": 1024.57, "lane": 0}, {"n": "generateRandomNumbers", "c": "integrate", "s": 10682.5, "d": 6.24, "lane": 0}, {"n": "integrateLangevinMiddlePart1", "c": "integrate", "s": 10689.64, "d": 6.88, "lane": 0}, {"n": "applySettleToVelocities", "c": "integrate", "s": 10697.25, "d": 24.03, "lane": 0}, {"n": "applyShakeToVelocities", "c": "integrate", "s": 10722.21, "d": 46.66, "lane": 0}, {"n": "integrateLangevinMiddlePart2", "c": "integrate", "s": 10769.7, "d": 16.06, "lane": 0}, {"n": "applySettleToPositions", "c": "integrate", "s": 10786.5, "d": 40.67, "lane": 0}, {"n": "applyShakeToPositions", "c": "integrate", "s": 10827.94, "d": 43.42, "lane": 0}, {"n": "integrateLangevinMiddlePart3", "c": "integrate", "s": 10872.23, "d": 19.81, "lane": 0}, {"n": "calcCenterOfMassMomentum", "c": "integrate", "s": 10892.9, "d": 8.8, "lane": 0}, {"n": "removeCenterOfMassMomentum", "c": "integrate", "s": 10902.5, "d": 7.1, "lane": 0}, {"n": "clearThreeBuffers", "c": "buffers", "s": 10910.43, "d": 4.77, "lane": 0}, {"n": "findBlockBounds", "c": "list", "s": 10917.73, "d": 10.82, "lane": 0}, {"n": "findAtomGridIndex", "c": "pme", "s": 10918.05, "d": 3.1, "lane": 1}, {"n": "computeRange", "c": "pme", "s": 10921.89, "d": 20.77, "lane": 1}, {"n": "computeSortKeys", "c": "list", "s": 10929.41, "d": 2.88, "lane": 0}, {"n": "sortShortList2", "c": "list", "s": 10933.12, "d": 58.98, "lane": 0}, {"n": "assignElementsToBuckets", "c": "pme", "s": 10943.39, "d": 15.62, "lane": 1}, {"n": "computeBucketPositions", "c": "pme", "s": 10959.87, "d": 2.98, "lane": 1}, {"n": "copyDataToBuckets", "c": "pme", "s": 10963.75, "d": 3.81, "lane": 1}, {"n": "sortBuckets", "c": "pme", "s": 10968.29, "d": 23.58, "lane": 1}, {"n": "gridSpreadCharge", "c": "pme", "s": 10992.8, "d": 208.45, "lane": 1}, {"n": "sortBoxData", "c": "list", "s": 10996.0, "d": 10.24, "lane": 0}, {"n": "findBlocksWithInteractions", "c": "list", "s": 11007.14, "d": 5.44, "lane": 0}, {"n": "computeBondedForces", "c": "bonded", "s": 11024.93, "d": 177.47, "lane": 0}, {"n": "regular_fft_r2c", "c": "pme", "s": 11202.02, "d": 5.7, "lane": 1}, {"n": "computeNonbonded", "c": "pair", "s": 11203.23, "d": 1040.35, "lane": 0}, {"n": "regular_fft", "c": "pme", "s": 11770.46, "d": 26.27, "lane": 1}, {"n": "regular_fft", "c": "pme", "s": 11797.63, "d": 12.96, "lane": 1}, {"n": "reciprocalConvolution", "c": "pme", "s": 11811.39, "d": 17.06, "lane": 1}, {"n": "regular_fft", "c": "pme", "s": 11829.31, "d": 11.1, "lane": 1}, {"n": "regular_fft", "c": "pme", "s": 11841.24, "d": 12.13, "lane": 1}, {"n": "regular_fft_c2r", "c": "pme", "s": 11854.3, "d": 14.62, "lane": 1}, {"n": "gridInterpolateForce", "c": "pme", "s": 11869.79, "d": 57.18, "lane": 1}, {"n": "integrateLangevinMiddlePart1", "c": "integrate", "s": 12244.57, "d": 7.01, "lane": 0}, {"n": "applySettleToVelocities", "c": "integrate", "s": 12252.38, "d": 23.71, "lane": 0}, {"n": "applyShakeToVelocities", "c": "integrate", "s": 12276.86, "d": 48.0, "lane": 0}, {"n": "integrateLangevinMiddlePart2", "c": "integrate", "s": 12325.66, "d": 15.58, "lane": 0}, {"n": "applySettleToPositions", "c": "integrate", "s": 12341.98, "d": 40.32, "lane": 0}, {"n": "applyShakeToPositions", "c": "integrate", "s": 12383.19, "d": 44.51, "lane": 0}, {"n": "integrateLangevinMiddlePart3", "c": "integrate", "s": 12428.57, "d": 20.0, "lane": 0}, {"n": "calcCenterOfMassMomentum", "c": "integrate", "s": 12449.4, "d": 8.8, "lane": 0}, {"n": "removeCenterOfMassMomentum", "c": "integrate", "s": 12459.03, "d": 7.49, "lane": 0}, {"n": "clearThreeBuffers", "c": "buffers", "s": 12467.29, "d": 4.77, "lane": 0}, {"n": "gridSpreadCharge", "c": "pme", "s": 12472.79, "d": 114.11, "lane": 1}, {"n": "findBlockBounds", "c": "list", "s": 12475.16, "d": 42.14, "lane": 0}, {"n": "computeSortKeys", "c": "list", "s": 12518.14, "d": 19.07, "lane": 0}, {"n": "sortShortList2", "c": "list", "s": 12538.07, "d": 82.88, "lane": 0}, {"n": "regular_fft_r2c", "c": "pme", "s": 12587.77, "d": 5.28, "lane": 1}, {"n": "regular_fft", "c": "pme", "s": 12593.88, "d": 5.02, "lane": 1}, {"n": "regular_fft", "c": "pme", "s": 12599.74, "d": 4.64, "lane": 1}, {"n": "reciprocalConvolution", "c": "pme", "s": 12605.21, "d": 3.42, "lane": 1}, {"n": "regular_fft", "c": "pme", "s": 12609.37, "d": 4.7, "lane": 1}, {"n": "regular_fft", "c": "pme", "s": 12614.81, "d": 4.93, "lane": 1}, {"n": "regular_fft_c2r", "c": "pme", "s": 12620.57, "d": 6.08, "lane": 1}, {"n": "sortBoxData", "c": "list", "s": 12624.66, "d": 3.71, "lane": 0}, {"n": "gridInterpolateForce", "c": "pme", "s": 12627.51, "d": 35.55, "lane": 1}, {"n": "findBlocksWithInteractions", "c": "list", "s": 12629.21, "d": 373.63, "lane": 0}, {"n": "computeBondedForces", "c": "bonded", "s": 13016.12, "d": 102.5, "lane": 0}, {"n": "computeNonbonded", "c": "pair", "s": 13119.41, "d": 1031.64, "lane": 0}, {"n": "integrateLangevinMiddlePart1", "c": "integrate", "s": 14151.85, "d": 7.04, "lane": 0}, {"n": "applySettleToVelocities", "c": "integrate", "s": 14159.73, "d": 23.46, "lane": 0}, {"n": "applyShakeToVelocities", "c": "integrate", "s": 14183.95, "d": 48.29, "lane": 0}, {"n": "integrateLangevinMiddlePart2", "c": "integrate", "s": 14233.13, "d": 15.74, "lane": 0}, {"n": "applySettleToPositions", "c": "integrate", "s": 14249.65, "d": 40.54, "lane": 0}, {"n": "applyShakeToPositions", "c": "integrate", "s": 14291.02, "d": 43.71, "lane": 0}, {"n": "integrateLangevinMiddlePart3", "c": "integrate", "s": 14335.63, "d": 20.03, "lane": 0}], "name": "Stock OpenMM 8.6.1", "plain_us": 1804.4, "nsday": 167.55}, "ours": {"steps": 1000, "wall_us": 743.5789649999999, "busy_us": 729.0458000000001, "cats": {"buffers": 3.3675660000000334, "list": 49.57230099999994, "pair": 477.35945300000037, "pme": 132.93317100000183, "bonded": 94.62083199999991, "integrate": 103.45537999999998, "barostat": 0.246464}, "wall": {"idle": 14.533164999999773, "buffers": 3.3675660000000334, "list": 49.57230099999994, "pair": 411.31035350002384, "pme": 66.67848750000094, "bonded": 94.41524799999992, "integrate": 103.45537999999998, "barostat": 0.246464}, "kernels": {"pairKernel2": 469.36, "fusedLangevinMiddleStep": 103.27, "spreadCharges": 87.41, "computeBondedForces": 61.28, "pruneTiles": 34.06, "exceptionKernel": 33.34, "gatherForces": 22.09, "regular_fft": 14.14, "flushSorted": 8.0, "clGather": 7.73, "buildTileLists": 6.19, "regular_fft_r2c": 3.96, "clearTwoBuffers": 3.23, "regular_fft_c2r": 3.18, "convolve": 1.84, "scatterAtoms": 0.43, "tl2Refresh": 0.33, "buildInfluence": 0.3, "binAtoms": 0.26, "DeviceScanKernel": 0.25, "fillChunks": 0.13, "reduceEnergy": 0.13, "computeSegmentSums": 0.13, "DeviceScanInitKernel": 0.11, "comSubtract": 0.1, "countChunks": 0.09, "comPartialMomentum": 0.08, "computeMoleculeShifts": 0.07, "scalePositions": 0.05, "computeKineticEnergy": 0.02, "sumKineticEnergy": 0.0}, "stepEnds": [3587.1, 4271.6, 4936.3, 5604.9], "timeline": [{"n": "clearTwoBuffers", "c": "buffers", "s": 1.02, "d": 3.2, "lane": 0}, {"n": "clGather", "c": "list", "s": 6.05, "d": 5.86, "lane": 0}, {"n": "pairKernel2", "c": "pair", "s": 16.45, "d": 528.54, "lane": 3}, {"n": "spreadCharges", "c": "pme", "s": 401.89, "d": 100.96, "lane": 0}, {"n": "regular_fft_r2c", "c": "pme", "s": 502.91, "d": 3.39, "lane": 0}, {"n": "regular_fft", "c": "pme", "s": 506.37, "d": 3.36, "lane": 0}, {"n": "regular_fft", "c": "pme", "s": 509.82, "d": 3.26, "lane": 0}, {"n": "convolve", "c": "pme", "s": 513.15, "d": 3.65, "lane": 0}, {"n": "regular_fft", "c": "pme", "s": 516.83, "d": 3.2, "lane": 0}, {"n": "regular_fft", "c": "pme", "s": 520.09, "d": 3.07, "lane": 0}, {"n": "regular_fft_c2r", "c": "pme", "s": 523.23, "d": 2.98, "lane": 0}, {"n": "gatherForces", "c": "pme", "s": 526.27, "d": 21.34, "lane": 0}, {"n": "exceptionKernel", "c": "bonded", "s": 545.21, "d": 34.34, "lane": 3}, {"n": "flushSorted", "c": "pair", "s": 579.61, "d": 7.68, "lane": 3}, {"n": "computeBondedForces", "c": "bonded", "s": 617.24, "d": 59.62, "lane": 0}, {"n": "reduceEnergy", "c": "buffers", "s": 677.63, "d": 5.86, "lane": 0}, {"n": "computeSegmentSums", "c": "barostat", "s": 1002.97, "d": 12.35, "lane": 0}, {"n": "computeMoleculeShifts", "c": "barostat", "s": 1016.15, "d": 6.78, "lane": 0}, {"n": "scalePositions", "c": "barostat", "s": 1023.83, "d": 4.77, "lane": 0}, {"n": "clearTwoBuffers", "c": "buffers", "s": 1029.5, "d": 3.23, "lane": 0}, {"n": "buildInfluence", "c": "pme", "s": 1038.71, "d": 15.07, "lane": 0}, {"n": "binAtoms", "c": "list", "s": 1065.24, "d": 6.37, "lane": 0}, {"n": "DeviceScanInitKernel", "c": "list", "s": 1074.11, "d": 1.34, "lane": 0}, {"n": "DeviceScanKernel", "c": "list", "s": 1084.89, "d": 3.74, "lane": 0}, {"n": "scatterAtoms", "c": "list", "s": 1092.15, "d": 10.59, "lane": 0}, {"n": "countChunks", "c": "list", "s": 1103.58, "d": 2.34, "lane": 0}, {"n": "DeviceScanInitKernel", "c": "list", "s": 1106.75, "d": 1.34, "lane": 0}, {"n": "DeviceScanKernel", "c": "list", "s": 1111.42, "d": 2.72, "lane": 0}, {"n": "fillChunks", "c": "list", "s": 1117.53, "d": 3.17, "lane": 0}, {"n": "tl2Refresh", "c": "list", "s": 1123.67, "d": 7.9, "lane": 0}, {"n": "buildTileLists", "c": "list", "s": 1134.87, "d": 149.06, "lane": 0}, {"n": "clGather", "c": "list", "s": 1305.11, "d": 7.17, "lane": 0}, {"n": "pruneTiles", "c": "list", "s": 1313.08, "d": 172.03, "lane": 0}, {"n": "clGather", "c": "list", "s": 1506.78, "d": 8.99, "lane": 0}, {"n": "spreadCharges", "c": "pme", "s": 1538.71, "d": 26.18, "lane": 0}, {"n": "pairKernel2", "c": "pair", "s": 1546.74, "d": 522.17, "lane": 2}, {"n": "regular_fft_r2c", "c": "pme", "s": 1918.93, "d": 43.1, "lane": 0}, {"n": "regular_fft", "c": "pme", "s": 1962.1, "d": 6.62, "lane": 0}, {"n": "regular_fft", "c": "pme", "s": 1968.79, "d": 8.22, "lane": 0}, {"n": "convolve", "c": "pme", "s": 1977.14, "d": 8.83, "lane": 0}, {"n": "regular_fft", "c": "pme", "s": 1986.04, "d": 8.83, "lane": 0}, {"n": "regular_fft", "c": "pme", "s": 1994.93, "d": 4.64, "lane": 0}, {"n": "regular_fft_c2r", "c": "pme", "s": 1999.64, "d": 5.02, "lane": 0}, {"n": "gatherForces", "c": "pme", "s": 2004.72, "d": 40.32, "lane": 0}, {"n": "exceptionKernel", "c": "bonded", "s": 2069.14, "d": 37.98, "lane": 2}, {"n": "flushSorted", "c": "pair", "s": 2107.19, "d": 7.9, "lane": 2}, {"n": "computeBondedForces", "c": "bonded", "s": 2141.36, "d": 62.27, "lane": 0}, {"n": "reduceEnergy", "c": "buffers", "s": 2204.47, "d": 7.04, "lane": 0}, {"n": "clearTwoBuffers", "c": "buffers", "s": 2435.83, "d": 3.14, "lane": 0}, {"n": "buildInfluence", "c": "pme", "s": 2449.78, "d": 15.17, "lane": 0}, {"n": "binAtoms", "c": "list", "s": 2468.11, "d": 6.4, "lane": 0}, {"n": "DeviceScanInitKernel", "c": "list", "s": 2475.41, "d": 1.34, "lane": 0}, {"n": "DeviceScanKernel", "c": "list", "s": 2485.49, "d": 3.62, "lane": 0}, {"n": "scatterAtoms", "c": "list", "s": 2492.75, "d": 10.46, "lane": 0}, {"n": "countChunks", "c": "list", "s": 2504.08, "d": 2.4, "lane": 0}, {"n": "DeviceScanInitKernel", "c": "list", "s": 2507.22, "d": 1.31, "lane": 0}, {"n": "DeviceScanKernel", "c": "list", "s": 2512.5, "d": 2.59, "lane": 0}, {"n": "fillChunks", "c": "list", "s": 2518.99, "d": 3.17, "lane": 0}, {"n": "tl2Refresh", "c": "list", "s": 2524.24, "d": 7.87, "lane": 0}, {"n": "buildTileLists", "c": "list", "s": 2535.31, "d": 152.93, "lane": 0}, {"n": "clGather", "c": "list", "s": 2715.28, "d": 7.2, "lane": 0}, {"n": "pruneTiles", "c": "list", "s": 2723.31, "d": 177.22, "lane": 0}, {"n": "clGather", "c": "list", "s": 2901.78, "d": 9.89, "lane": 0}, {"n": "pairKernel2", "c": "pair", "s": 2912.11, "d": 461.92, "lane": 1}, {"n": "spreadCharges", "c": "pme", "s": 3236.46, "d": 89.44, "lane": 0}, {"n": "regular_fft_r2c", "c": "pme", "s": 3325.97, "d": 3.9, "lane": 0}, {"n": "regular_fft", "c": "pme", "s": 3329.97, "d": 3.74, "lane": 0}, {"n": "regular_fft", "c": "pme", "s": 3333.77, "d": 3.9, "lane": 0}, {"n": "convolve", "c": "pme", "s": 3337.74, "d": 1.76, "lane": 0}, {"n": "regular_fft", "c": "pme", "s": 3339.57, "d": 3.58, "lane": 0}, {"n": "regular_fft", "c": "pme", "s": 3343.21, "d": 3.52, "lane": 0}, {"n": "regular_fft_c2r", "c": "pme", "s": 3346.8, "d": 3.3, "lane": 0}, {"n": "gatherForces", "c": "pme", "s": 3350.16, "d": 25.73, "lane": 0}, {"n": "exceptionKernel", "c": "bonded", "s": 3374.12, "d": 36.13, "lane": 1}, {"n": "flushSorted", "c": "pair", "s": 3410.32, "d": 7.68, "lane": 1}, {"n": "computeBondedForces", "c": "bonded", "s": 3419.76, "d": 62.34, "lane": 0}, {"n": "fusedLangevinMiddleStep", "c": "integrate", "s": 3482.89, "d": 104.22, "lane": 0}, {"n": "clearTwoBuffers", "c": "buffers", "s": 3588.17, "d": 3.17, "lane": 0}, {"n": "clGather", "c": "list", "s": 3592.4, "d": 5.7, "lane": 0}, {"n": "pairKernel2", "c": "pair", "s": 3598.54, "d": 448.35, "lane": 1}, {"n": "spreadCharges", "c": "pme", "s": 3923.27, "d": 82.43, "lane": 0}, {"n": "regular_fft_r2c", "c": "pme", "s": 4005.77, "d": 3.3, "lane": 0}, {"n": "regular_fft", "c": "pme", "s": 4009.13, "d": 3.49, "lane": 0}, {"n": "regular_fft", "c": "pme", "s": 4012.68, "d": 3.33, "lane": 0}, {"n": "convolve", "c": "pme", "s": 4016.07, "d": 1.63, "lane": 0}, {"n": "regular_fft", "c": "pme", "s": 4017.77, "d": 3.39, "lane": 0}, {"n": "regular_fft", "c": "pme", "s": 4021.26, "d": 3.33, "lane": 0}, {"n": "regular_fft_c2r", "c": "pme", "s": 4024.65, "d": 3.01, "lane": 0}, {"n": "gatherForces", "c": "pme", "s": 4027.75, "d": 21.06, "lane": 0}, {"n": "exceptionKernel", "c": "bonded", "s": 4046.99, "d": 31.42, "lane": 1}, {"n": "flushSorted", "c": "pair", "s": 4078.51, "d": 7.65, "lane": 1}, {"n": "computeBondedForces", "c": "bonded", "s": 4087.11, "d": 60.83, "lane": 0}, {"n": "comPartialMomentum", "c": "integrate", "s": 4148.74, "d": 7.42, "lane": 0}, {"n": "comSubtract", "c": "integrate", "s": 4157.06, "d": 9.66, "lane": 0}, {"n": "fusedLangevinMiddleStep", "c": "integrate", "s": 4167.59, "d": 103.97, "lane": 0}, {"n": "clearTwoBuffers", "c": "buffers", "s": 4272.46, "d": 3.2, "lane": 0}, {"n": "clGather", "c": "list", "s": 4276.74, "d": 5.73, "lane": 0}, {"n": "pairKernel2", "c": "pair", "s": 4282.92, "d": 451.26, "lane": 1}, {"n": "spreadCharges", "c": "pme", "s": 4608.33, "d": 80.93, "lane": 0}, {"n": "regular_fft_r2c", "c": "pme", "s": 4689.32, "d": 3.36, "lane": 0}, {"n": "regular_fft", "c": "pme", "s": 4692.74, "d": 3.42, "lane": 0}, {"n": "regular_fft", "c": "pme", "s": 4696.23, "d": 3.42, "lane": 0}, {"n": "convolve", "c": "pme", "s": 4699.72, "d": 1.66, "lane": 0}, {"n": "regular_fft", "c": "pme", "s": 4701.48, "d": 3.3, "lane": 0}, {"n": "regular_fft", "c": "pme", "s": 4704.84, "d": 3.26, "lane": 0}, {"n": "regular_fft_c2r", "c": "pme", "s": 4708.2, "d": 2.98, "lane": 0}, {"n": "gatherForces", "c": "pme", "s": 4711.27, "d": 20.38, "lane": 0}, {"n": "exceptionKernel", "c": "bonded", "s": 4734.24, "d": 30.98, "lane": 1}, {"n": "flushSorted", "c": "pair", "s": 4765.28, "d": 7.74, "lane": 1}, {"n": "computeBondedForces", "c": "bonded", "s": 4773.96, "d": 59.3, "lane": 0}, {"n": "fusedLangevinMiddleStep", "c": "integrate", "s": 4834.02, "d": 102.3, "lane": 0}, {"n": "clearTwoBuffers", "c": "buffers", "s": 4937.25, "d": 3.14, "lane": 0}, {"n": "clGather", "c": "list", "s": 4941.38, "d": 5.73, "lane": 0}, {"n": "pairKernel2", "c": "pair", "s": 4947.56, "d": 454.05, "lane": 1}, {"n": "spreadCharges", "c": "pme", "s": 5274.47, "d": 81.98, "lane": 0}, {"n": "regular_fft_r2c", "c": "pme", "s": 5356.55, "d": 3.39, "lane": 0}, {"n": "regular_fft", "c": "pme", "s": 5360.0, "d": 4.19, "lane": 0}, {"n": "regular_fft", "c": "pme", "s": 5364.29, "d": 3.33, "lane": 0}, {"n": "convolve", "c": "pme", "s": 5367.71, "d": 1.66, "lane": 0}, {"n": "regular_fft", "c": "pme", "s": 5369.44, "d": 3.39, "lane": 0}, {"n": "regular_fft", "c": "pme", "s": 5372.93, "d": 3.33, "lane": 0}, {"n": "regular_fft_c2r", "c": "pme", "s": 5376.32, "d": 2.98, "lane": 0}, {"n": "gatherForces", "c": "pme", "s": 5379.36, "d": 20.9, "lane": 0}, {"n": "exceptionKernel", "c": "bonded", "s": 5401.66, "d": 31.87, "lane": 1}, {"n": "flushSorted", "c": "pair", "s": 5433.63, "d": 7.68, "lane": 1}, {"n": "computeBondedForces", "c": "bonded", "s": 5442.37, "d": 58.62, "lane": 0}, {"n": "fusedLangevinMiddleStep", "c": "integrate", "s": 5501.79, "d": 103.1, "lane": 0}], "name": "OpenVrooMM 8.6.1+vroomm.8", "plain_us": 738.4, "nsday": 409.55}}}, "why": {"pair": "The direct-space Coulomb and Lennard-Jones work moves to the tiled pair kernel. On HCAR2 it also handles the CHARMM NBFIX lookup.", "list": "OpenVrooMM reuses and prunes two-level lists on fixed intervals. The outer list is rebuilt every 40 steps and pruned every 6.", "pme": "OpenVrooMM uses prolate Ewald splitting and its own charge spreading, FFT, and force gathering. The second CUDA stream overlaps this work with direct-space forces.", "integrate": "FastLMI fuses the Langevin position and velocity updates with the SETTLE and SHAKE constraint passes.", "bonded": "Bonds, angles and torsions still use OpenMM. OpenVrooMM evaluates excluded pairs and 1-4 corrections in a separate kernel.", "barostat": "The membrane barostat attempts a box move every 100 steps. Purple marks its dedicated kernels. The attempt also runs extra potential-energy evaluations, which keep their force and PME colors.", "buffers": "Buffer clearing, copying and force accumulation.", "idle": "Time with no recorded GPU kernel, including gaps between CUDA launches."}, "catOf": {"computeNonbonded": "pair", "findBlocksWithInteractions": "list", "gridSpreadCharge": "pme", "computeBondedForces": "bonded", "sortShortList2": "list", "gridInterpolateForce": "pme", "applyShakeToVelocities": "integrate", "applyShakeToPositions": "integrate", "applySettleToPositions": "integrate", "regular_fft": "pme", "findBlockBounds": "list", "applySettleToVelocities": "integrate", "integrateLangevinMiddlePart3": "integrate", "integrateLangevinMiddlePart2": "integrate", "sortBuckets": "pme", "computeSortKeys": "list", "reciprocalConvolution": "pme", "computeRange": "pme", "scalePositions": "barostat", "regular_fft_r2c": "pme", "regular_fft_c2r": "pme", "calcCenterOfMassMomentum": "integrate", "assignElementsToBuckets": "pme", "removeCenterOfMassMomentum": "integrate", "integrateLangevinMiddlePart1": "integrate", "sortBoxData": "list", "computeKineticEnergy": "integrate", "clearThreeBuffers": "buffers", "copyDataToBuckets": "pme", "findAtomGridIndex": "pme", "generateRandomNumbers": "integrate", "computeBucketPositions": "pme", "gridEvaluateEnergy": "pme", "reduceEnergy": "buffers", "addEnergy": "buffers", "copyFloatBuffer": "buffers", "pairKernel2": "pair", "fusedLangevinMiddleStep": "integrate", "spreadCharges": "pme", "pruneTiles": "list", "exceptionKernel": "bonded", "gatherForces": "pme", "flushSorted": "pair", "clGather": "list", "buildTileLists": "list", "clearTwoBuffers": "buffers", "convolve": "pme", "scatterAtoms": "list", "tl2Refresh": "list", "buildInfluence": "pme", "binAtoms": "list", "DeviceScanKernel": "list", "fillChunks": "list", "computeSegmentSums": "barostat", "DeviceScanInitKernel": "list", "comSubtract": "integrate", "countChunks": "list", "comPartialMomentum": "integrate", "computeMoleculeShifts": "barostat", "sumKineticEnergy": "buffers"}, "foot": ["Measured December 11, 2026 on an NVIDIA L4 at 1500 MHz, driver 580.196.07. NPT with a membrane barostat (1 bar, 0 mN/m), mixed precision, 310 K, and 3.5 fs with hydrogen mass repartitioning.", "Stock OpenMM 8.6.1 uses the upstream CUDA 12.9 wheel; OpenVrooMM uses the patched 8.6.1+vroomm.8 wheel, CUDA 12.4, and default lists.", "The timeline starts with one barostat attempt, followed by three ordinary steps. LangevinMiddle regulates temperature every step.", "The headline uses the mean of two unprofiled 3,000-step runs. The phase bars use 1,000 steady-state steps from one Nsight Systems trace per configuration. Expanded kernel times are cumulative, so overlapping kernels can sum to more than the elapsed time."]};
+const CAT = {
+  pair: {label: "Pair kernel", color: "var(--c-pair)"},
+  list: {label: "Neighbour search & sort", color: "var(--c-list)"},
+  pme: {label: "PME (reciprocal space)", color: "var(--c-pme)"},
+  integrate: {label: "Langevin & constraints", color: "var(--c-integrate)"},
+  bonded: {label: "Bonded & 1-4 exceptions", color: "var(--c-bonded)"},
+  buffers: {label: "Buffer clears", color: "var(--c-buffers)"},
+  other: {label: "Other", color: "var(--c-idle)"},
+  barostat: {label: "Barostat kernels", color: "#7865A6"},
+  idle: {label: "GPU idle", color: "var(--c-idle)"},
+};
+const ORDER = ["pair", "list", "pme", "integrate", "bonded", "barostat", "buffers", "idle"];
+const WHY = DATA.why;
+let sys = Object.keys(DATA.systems)[0];
+const $ = id => document.getElementById(id);
+const fmt = (v, d = 0) => v.toLocaleString("en-US", {maximumFractionDigits: d, minimumFractionDigits: d});
+const tip = $("tip");
+function showTip(e, html) { tip.innerHTML = html; tip.hidden = false; moveTip(e); }
+function moveTip(e) { const w = tip.offsetWidth, h = tip.offsetHeight; let x = e.clientX + 14, y = e.clientY + 14;
+  if (x + w > innerWidth - 8) x = e.clientX - w - 14; if (y + h > innerHeight - 8) y = e.clientY - h - 14; tip.style.left = x + "px"; tip.style.top = y + "px"; }
+function hideTip() { tip.hidden = true; }
+
+function seg(el, items, cur, on) {
+  el.innerHTML = "";
+  for (const [k, label] of items) { const b = document.createElement("button"); b.type = "button"; b.textContent = label;
+    b.setAttribute("aria-pressed", k === cur); b.onclick = () => on(k); el.appendChild(b); }
+}
+// Bonded's magenta sits close to the list's orange, so it also carries a 45-degree hatch everywhere it is drawn.
+const BONDED_HATCH = "repeating-linear-gradient(45deg, var(--c-bonded) 0 3px, color-mix(in srgb, var(--c-bonded) 30%, var(--bg)) 3px 5px)";
+function bg(c) { return c === "bonded" ? BONDED_HATCH : (CAT[c] || CAT.other).color; }
+function legend() {
+  $("legend").innerHTML = ORDER.map(c => `<span><i class="sw ${c === "idle" ? "idle" : ""}" style="${c === "idle" ? "" : "background:" + bg(c)}"></i>${CAT[c].label}</span>`).join("");
+}
+
+function runsOf(S) { return [[S.stock.name, S.stock], [S.ours.name, S.ours]]; }
+function timeline() {
+  const S = DATA.systems[sys], runs = runsOf(S);
+  const W = 940, left = 205, right = 12, laneH = 26, laneGap = 6, blockGap = 34, top = 8;
+  const tmax = Math.max(...runs.map(([, r]) => r.stepEnds[3]));
+  const x = t => left + (t / tmax) * (W - left - right);
+  let y = top, out = [];
+  // axis ticks every 500 us
+  const step = tmax > 10000 ? 2000 : 1000;
+  const lanes = run => Math.max(...run.timeline.map(k => k.lane)) + 1;
+  const height = run => lanes(run) * (laneH + laneGap) - laneGap;
+  const H = top + runs.reduce((sum, [, run]) => sum + height(run), 0) + (runs.length - 1) * blockGap + 34;
+  for (let t = 0; t <= tmax; t += step) out.push(`<line x1="${x(t)}" x2="${x(t)}" y1="${top}" y2="${H - 26}" stroke="var(--grid)" stroke-width="1"/>`,
+    `<text x="${x(t)}" y="${H - 10}" font-size="11" fill="var(--faint)" text-anchor="middle" font-family="var(--f-mono)">${t === 0 ? "0" : fmt(t / 1000, t % 1000 ? 2 : 0) + " ms"}</text>`);
+  runs.forEach(([name, r], ri) => {
+    out.push(`<text x="0" y="${y + 11}" font-size="12.5" font-weight="600" fill="var(--fg)" font-family="var(--f-body)">${name}</text>`,
+      `<text x="0" y="${y + 27}" font-size="11.5" fill="var(--muted)" font-family="var(--f-mono)">${fmt(r.wall_us)} µs/step</text>`);
+    for (let l = 0; l < lanes(r); l++) {
+      const ly = y + l * (laneH + laneGap);
+      out.push(`<rect x="${left}" y="${ly}" width="${W - left - right}" height="${laneH}" fill="var(--grid)" opacity="0.45" rx="3"/>`);
+      out.push(`<text x="${left - 8}" y="${ly + laneH / 2 + 4}" font-size="10.5" fill="var(--faint)" text-anchor="end" font-family="var(--f-mono)">${"stream " + (l + 1)}</text>`);
+    }
+    r.timeline.forEach((k, i) => {
+      const ly = y + k.lane * (laneH + laneGap), w = Math.max(1, x(k.s + k.d) - x(k.s));
+      out.push(`<rect class="tl-rect" data-r="${ri}" data-i="${i}" x="${x(k.s)}" y="${ly + 2}" width="${w}" height="${laneH - 4}" fill="${k.c === "bonded" ? "url(#hatchBonded)" : (CAT[k.c] || CAT.other).color}" rx="${w > 4 ? 2 : 0}"/>`);
+    });
+    r.stepEnds.forEach((t, i) => out.push(`<line x1="${x(t)}" x2="${x(t)}" y1="${y - 3}" y2="${y + height(r) + 3}" stroke="var(--fg)" stroke-width="1.5"/>`,
+      `<text x="${x(t) - 4}" y="${y + height(r) + 15}" font-size="10.5" fill="var(--muted)" text-anchor="end" font-family="var(--f-mono)">${i === 0 ? "step 1 · barostat attempt" : "step " + (i + 1)}</text>`));
+    y += height(r) + blockGap;
+  });
+  const defs = `<defs><pattern id="hatchBonded" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+    <rect width="5" height="5" fill="var(--c-bonded)" opacity="0.35"/><rect width="3" height="5" fill="var(--c-bonded)"/></pattern></defs>`;
+  const svg = $("tl"); svg.setAttribute("viewBox", `0 0 ${W} ${H}`); svg.innerHTML = defs + out.join("");
+  svg.onpointermove = svg.onclick = e => { const t = e.target; if (!t.classList.contains("tl-rect")) return hideTip();
+    const k = runs[+t.dataset.r][1].timeline[+t.dataset.i];
+    showTip(e, `<b>${k.n}</b><br>${(CAT[k.c] || CAT.other).label} · ${fmt(k.d, 1)} µs`); };
+  svg.onpointerleave = hideTip;
+}
+
+function headline() {
+  const {stock, ours} = DATA.systems[sys];
+  $("headline").innerHTML = `<div><div class="big">${fmt(stock.plain_us / ours.plain_us, 2)}×</div><div class="k">speedup outside profiler</div></div>
+    <div><div class="big mono">${fmt(stock.plain_us)}<small>µs</small></div><div class="k">stock OpenMM step</div></div>
+    <div><div class="big mono">${fmt(ours.plain_us)}<small>µs</small></div><div class="k">OpenVrooMM step</div></div>
+    <div><div class="big mono">${fmt(ours.nsday)}<small>ns/day</small></div><div class="k">vs ${fmt(stock.nsday)} stock</div></div>`;
+}
+
+function bars() {
+  const S = DATA.systems[sys], rows = runsOf(S);
+  const max = S.stock.wall_us;
+  $("bars").innerHTML = rows.map(([n, r], ri) => `<div class="mb-row"><div>${n}</div><div class="mb-bar" style="width:${100 * r.wall_us / max}%">${
+    ORDER.filter(c => (r.wall[c] || 0) > 0.5).map(c => `<div data-r="${ri}" data-c="${c}" style="flex:${r.wall[c]} 0 0; background:${c === "idle" ? "repeating-linear-gradient(135deg, var(--c-idle) 0 2px, transparent 2px 5px)" : bg(c)}"></div>`).join("")
+  }</div><div class="mono" style="text-align:right">${fmt(r.wall_us)} µs</div></div>`).join("");
+  $("bars").onmousemove = e => { const d = e.target.dataset; if (!d.c) return hideTip(); const r = rows[+d.r][1];
+    showTip(e, `${CAT[d.c].label}<br><b>${fmt(r.wall[d.c], 1)} µs</b> of ${fmt(r.wall_us)} µs per step`); };
+  $("bars").onmouseleave = hideTip;
+}
+
+function attr() {
+  const S = DATA.systems[sys], a = S.stock, b = S.ours;
+  const rows = ORDER.map(c => ({c, s: a.wall[c] || 0, o: b.wall[c] || 0})).filter(r => r.s + r.o > 1).sort((p, q) => (q.s - q.o) - (p.s - p.o));
+  const kerns = (r, c) => Object.entries(r.kernels).filter(([n]) => (DATA.catOf[n] || "other") === c);
+  $("attr").innerHTML = `<thead><tr><th>Part of the step</th><th class="num">Stock</th><th class="num">OpenVrooMM</th><th class="num">Saved</th></tr></thead><tbody>` +
+    rows.map((r, i) => { const w = WHY[r.c] || "";
+      const ks = kerns(a, r.c), ko = kerns(b, r.c);
+      return `<tr><td><span class="catname"><i class="sw ${r.c === "idle" ? "idle" : ""}" style="${r.c === "idle" ? "" : "background:" + bg(r.c)}"></i>${CAT[r.c].label}</span>
+        <div class="why">${w}</div>${ks.length + ko.length ? `<button class="rowbtn" type="button" id="kb${i}" aria-expanded="false">Show kernels</button>
+        <div class="kern" id="kd${i}" hidden><span class="h">stock</span><span></span><span></span>${ks.map(([n, v]) => `<span>${n}</span><span>${fmt(v, 1)} µs</span><span></span>`).join("")}
+        <span class="h">OpenVrooMM</span><span></span><span></span>${ko.map(([n, v]) => `<span>${n}</span><span>${fmt(v, 1)} µs</span><span></span>`).join("")}</div>` : ""}</td>
+        <td class="num">${fmt(r.s)} µs</td><td class="num">${fmt(r.o)} µs</td><td class="num ${r.s - r.o > 0 ? "gain" : ""}">${r.s - r.o >= 0 ? "−" : "+"}${fmt(Math.abs(r.s - r.o))} µs</td></tr>`; }).join("") +
+    `<tr><td><b>Whole step</b></td><td class="num"><b>${fmt(a.wall_us)} µs</b></td><td class="num"><b>${fmt(b.wall_us)} µs</b></td><td class="num gain">−${fmt(a.wall_us - b.wall_us)} µs</td></tr></tbody>`;
+  rows.forEach((r, i) => { const btn = $("kb" + i); if (!btn) return; btn.onclick = () => { const d = $("kd" + i); d.hidden = !d.hidden;
+    btn.setAttribute("aria-expanded", !d.hidden); btn.textContent = d.hidden ? "Show kernels" : "Hide kernels"; }; });
+}
+
+function render() {
+  hideTip();
+  headline();
+  timeline();
+  bars();
+  attr();
+}
+legend();
+render();
+$("foot").innerHTML = DATA.foot.map(s => `<div>${s}</div>`).join("");
+</script>
+</body>
+</html>

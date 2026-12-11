@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Systems, engine settings, and speedup calculations for the GPU benchmark comparison.">
+  <title>Benchmark methodology · OpenVrooMM</title>
+  <link rel="icon" type="image/svg+xml" href="../assets/logo/openvroomm-icon.svg">
+  <link rel="stylesheet" href="../assets/site.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="wordmark" href="../"><img src="../assets/logo/openvroomm-wordmark.svg" width="292" height="41" alt="OpenVrooMM"></a>
+      <nav class="site-nav" aria-label="Main navigation">
+        <a href="../getting-started.html">Get started</a>
+        <a href="../usage.html">Usage</a>
+        <a href="../how-it-works.html">How it works</a>
+        <a href="../benchmarks/">Benchmarks</a>
+        <a class="github-link" href="https://github.com/drorlab/openvroomm">
+          <img src="../assets/github.svg" width="16" height="16" alt="">GitHub
+        </a>
+      </nav>
+    </div>
+  </header>
+  <main id="main" class="wrap article">
+    <header class="page-intro">
+      <h1>Benchmark methodology</h1>
+      <p>The comparison page shows single simulations at a 0.9 nm nonbonded cutoff. The full dataset also includes other RTX 4090 conditions.</p>
+    </header>
+<nav class="section-nav" aria-label="Benchmark navigation"><a href="./">Back to comparison</a><a href="results.json" download>Download the full results (JSON)</a></nav>
+<section>
+  <h2>A40, RTX 3090, and Titan Xp</h2>
+  <p>The 0.9 nm results cover one simulation of HCAR2 or HCAR2 + Gi. The reported rates include stock OpenMM, OpenVrooMM with strict or default fixed-interval pair lists, Amber24, and Amber26. Amber26 was reported on Titan Xp for HCAR2 only. The chart uses the supplied rates to one decimal place.</p>
+</section>
+<section>
+  <h2>RTX 4090 systems and protocol</h2>
+  <p>Measured on December 9, 2026 on one NVIDIA GeForce RTX 4090 with driver 620.73.04. The three CHARMM membrane systems were HCAR2 (66,696 atoms), GCGR–POPC (171,418 atoms), and HCAR2 + Gi (217,201 atoms).</p>
+  <p>The RTX 4090 runs used NVT at 310 K, a 4 fs timestep with hydrogen mass repartitioning, rigid water, and mixed precision. Each simulation ran 4,000 warmup steps followed by 8,000 timed steps, with a 0.2 nm Lennard-Jones switching width.</p>
+</section>
+<section>
+  <h2>RTX 4090 engine settings</h2>
+  <p>Stock OpenMM 8.6.1 used LangevinMiddle and a PME error tolerance of 5 × 10<sup>−4</sup>. OpenVrooMM 1.2 used FastLMI and its own smooth PME, with either strict pair lists or the <a href="../usage.html#pair-lists">default fixed-interval pair lists</a> selected with a modeled drift tolerance of 0.005 kJ/mol/ps per atom.</p>
+  <p>GROMACS 2026.3 used CUDA for short-range, PME, and most bonded calculations, with integration and constraints on the CPU. The single-simulation GROMACS rates use the faster eligible median from the tuned and full-CPU controls.</p>
+</section>
+<section>
+  <h2>Throughput and speedup</h2>
+  <p>Throughput is the number of simulated nanoseconds per wall-clock day on one GPU.</p>
+  <p>The RTX 4090 rates are trial medians. Strict OpenVrooMM and stock OpenMM rates come from the original sweeps. Default OpenVrooMM rates come from the fixed-list sweeps.</p>
+  <p>Speedup divides each engine’s throughput by stock OpenMM throughput for the same GPU, system, workload, and cutoff. The calculation uses the full precision available in the results JSON. A dash means the matching stock OpenMM measurement is unavailable.</p>
+</section>
+<section>
+  <h2>Additional results in the download</h2>
+  <p>The full dataset includes RTX 4090 results at a 1.2 nm cutoff for single simulations and for two concurrent replicas with and without CUDA Multi-Process Service (MPS). These runs used the same starting snapshots, masses, and switching width as the 0.9 nm runs. OpenVrooMM used strict pair lists for the two-replica runs.</p>
+  <p>For two replicas, aggregate throughput divides the sum of their simulated time by the span from the earliest timed start to the latest timed finish.</p>
+</section>
+<section>
+  <h2>Figures from the README</h2>
+  <p>The <a href="../hcar2-gpu-speedup-v11.svg">RTX 3090 and RTX 4090 comparison</a> shows speedup relative to stock OpenMM and absolute throughput for CHARMM36m HCAR2 and HCAR2 + Gi. The <a href="../hcar2-npt-profile-v8.svg">NPT timing figure</a> breaks down GPU walltime per step on the NVIDIA L4 and shows a 2.44× speedup over stock OpenMM.</p>
+</section>
+  </main>
+  <footer class="site-footer"><div class="wrap footer-inner"><span>OpenVrooMM · Dror Lab</span><a href="https://github.com/drorlab/openvroomm">Project repository</a></div></footer>
+</body>
+</html>

@@ -1,0 +1,18 @@
+# a separate OpenMM checkout (the patches are in patches/) and build_channel.sh work dirs
+/openmm/
+/work/
+/channel/
+# build products and caches
+build/
+__pycache__/
+*.pyc
+/conda/out/
+# large binaries: archives, profiles
+*.tar.gz
+*.tar.bz2
+*.nsys-rep
+*.ncu-rep
+*.sqlite
+*.qdrep
+vroommnb/vroommnb
+vroommnb/*.bin

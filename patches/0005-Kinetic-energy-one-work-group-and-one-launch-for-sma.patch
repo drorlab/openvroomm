@@ -1,0 +1,163 @@
+From 91b2a6da45a8c65705395a05e02bb3efd9ed1810 Mon Sep 17 00:00:00 2001
+From: "Daniel D. Richman" <ddrichma@stanford.edu>
+Date: Fri, 4 Dec 2026 23:26:15 +0000
+Subject: [PATCH 5/5] Kinetic energy: one work group and one launch for small
+ systems
+
+At most 1024 atoms (mixed/double) or 16384 (single), computeKineticEnergy runs as one work group in stock's
+summation order and writes the result itself, so there is no second launch and the result is bit-identical to
+the single-group kernel. Larger systems use the multi-group reduction. The thresholds are the crossovers
+measured on an NVIDIA L4.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ platforms/common/src/IntegrationUtilities.cpp | 44 ++++++++++++-------
+ .../src/kernels/integrationUtilities.cc       | 34 +++++++++-----
+ 2 files changed, 51 insertions(+), 27 deletions(-)
+
+diff --git a/platforms/common/src/IntegrationUtilities.cpp b/platforms/common/src/IntegrationUtilities.cpp
+index fdf51b423..f4a751b7d 100644
+--- a/platforms/common/src/IntegrationUtilities.cpp
++++ b/platforms/common/src/IntegrationUtilities.cpp
+@@ -114,15 +114,23 @@ IntegrationUtilities::IntegrationUtilities(ComputeContext& context, const System
+     if (keWorkGroupSize > 512)
+         keWorkGroupSize = 512;
+ 
+-    // The kinetic energy is summed in two passes: each work group sums a contiguous share of the atoms, then a
+-    // single work group adds up the partial sums in a fixed order, so the result is deterministic.
+-
+-    keNumGroups = min(context.getNumThreadBlocks(), (context.getNumAtoms()+keWorkGroupSize-1)/keWorkGroupSize);
+-    keNumGroups = max(keNumGroups, 1);
+-    if (context.getUseDoublePrecision() || context.getUseMixedPrecision())
+-        kineticEnergyPartialSums.initialize<double>(context, keNumGroups, "kineticEnergyPartialSums");
+-    else
+-        kineticEnergyPartialSums.initialize<float>(context, keNumGroups, "kineticEnergyPartialSums");
++    // Small systems sum the kinetic energy in a single work group, which writes the final result (one kernel
++    // launch).  Larger ones sum it in two passes: each work group sums a contiguous share of the atoms, then a
++    // single work group adds up the partial sums in a fixed order, so the result is deterministic.  The second
++    // launch costs a few microseconds, which only pays off once the single work group gets slow.  With mixed or
++    // double precision the per-atom math is in double, so that happens at a much smaller size.
++
++    const bool doubleKE = (context.getUseDoublePrecision() || context.getUseMixedPrecision());
++    const int maxAtomsForOneGroup = (doubleKE ? 1024 : 16384);
++    keNumGroups = 1;
++    if (context.getNumAtoms() > maxAtomsForOneGroup)
++        keNumGroups = max(1, min(context.getNumThreadBlocks(), (context.getNumAtoms()+keWorkGroupSize-1)/keWorkGroupSize));
++    if (keNumGroups > 1) {
++        if (doubleKE)
++            kineticEnergyPartialSums.initialize<double>(context, keNumGroups, "kineticEnergyPartialSums");
++        else
++            kineticEnergyPartialSums.initialize<float>(context, keNumGroups, "kineticEnergyPartialSums");
++    }
+ 
+     // Record the set of constraints and how many constraints each atom is involved in.
+ 
+@@ -618,6 +626,7 @@ IntegrationUtilities::IntegrationUtilities(ComputeContext& context, const System
+     defines["NUM_SYMMETRY"] = context.intToString(numSymmetry);
+     defines["PADDED_NUM_ATOMS"] = context.intToString(context.getPaddedNumAtoms());
+     defines["KE_WORK_GROUP_SIZE"] = context.intToString(keWorkGroupSize);
++    defines["KE_NUM_GROUPS"] = context.intToString(keNumGroups);
+     if (hasOverlappingVsites)
+         defines["HAS_OVERLAPPING_VSITES"] = "1";
+     if (numVsiteStages > 1)
+@@ -639,7 +648,8 @@ IntegrationUtilities::IntegrationUtilities(ComputeContext& context, const System
+     randomKernel = program->createKernel("generateRandomNumbers");
+     timeShiftKernel = program->createKernel("timeShiftVelocities");
+     kineticEnergyKernel = program->createKernel("computeKineticEnergy");
+-    kineticEnergySumKernel = program->createKernel("sumKineticEnergy");
++    if (keNumGroups > 1)
++        kineticEnergySumKernel = program->createKernel("sumKineticEnergy");
+ 
+     // Set arguments for virtual site kernels.
+ 
+@@ -803,10 +813,13 @@ IntegrationUtilities::IntegrationUtilities(ComputeContext& context, const System
+     // Set arguments of kinetic energy kernel.
+ 
+     kineticEnergyKernel->addArg(context.getVelm());
+-    kineticEnergyKernel->addArg(kineticEnergyPartialSums);
+-    kineticEnergySumKernel->addArg(kineticEnergyPartialSums);
+-    kineticEnergySumKernel->addArg(keNumGroups);
+-    kineticEnergySumKernel->addArg(kineticEnergy);
++    if (keNumGroups > 1) {
++        kineticEnergyKernel->addArg(kineticEnergyPartialSums);
++        kineticEnergySumKernel->addArg(kineticEnergyPartialSums);
++        kineticEnergySumKernel->addArg(kineticEnergy);
++    }
++    else
++        kineticEnergyKernel->addArg(kineticEnergy);
+ }
+ 
+ void IntegrationUtilities::setNextStepSize(double size) {
+@@ -980,7 +993,8 @@ double IntegrationUtilities::computeKineticEnergy(double timeShift) {
+     // Compute the kinetic energy.
+     
+     kineticEnergyKernel->execute(keNumGroups*keWorkGroupSize, keWorkGroupSize);
+-    kineticEnergySumKernel->execute(keWorkGroupSize, keWorkGroupSize);
++    if (keNumGroups > 1)
++        kineticEnergySumKernel->execute(keWorkGroupSize, keWorkGroupSize);
+     
+     // Restore the velocities.
+     
+diff --git a/platforms/common/src/kernels/integrationUtilities.cc b/platforms/common/src/kernels/integrationUtilities.cc
+index 3bc49d048..20646c735 100644
+--- a/platforms/common/src/kernels/integrationUtilities.cc
++++ b/platforms/common/src/kernels/integrationUtilities.cc
+@@ -1136,15 +1136,19 @@ KERNEL void timeShiftVelocities(GLOBAL mixed4* RESTRICT velm, GLOBAL const mm_lo
+ }
+ 
+ /**
+- * Compute the total kinetic energy.
++ * Compute the kinetic energy.  With KE_NUM_GROUPS == 1, a single work group sums m*v^2 over all atoms and writes
++ * the final result.  Otherwise this is the first pass: each work group sums a contiguous range of atoms and writes
++ * one partial sum, and sumKineticEnergy() adds them up.
+  */
+-/**
+- * First pass of the kinetic energy: each work group sums m*v^2 over a contiguous range of atoms.
+- */
+-KERNEL void computeKineticEnergy(GLOBAL mixed4* RESTRICT velm, GLOBAL mixed* RESTRICT partialSums) {
++KERNEL void computeKineticEnergy(GLOBAL mixed4* RESTRICT velm, GLOBAL mixed* RESTRICT result) {
+     LOCAL mixed tempBuffer[KE_WORK_GROUP_SIZE];
+-    const int start = (int) (GROUP_ID*((mm_long) NUM_ATOMS)/NUM_GROUPS);
+-    const int end = (int) ((GROUP_ID+1)*((mm_long) NUM_ATOMS)/NUM_GROUPS);
++#if KE_NUM_GROUPS == 1
++    const int start = 0;
++    const int end = NUM_ATOMS;
++#else
++    const int start = (int) (GROUP_ID*((mm_long) NUM_ATOMS)/KE_NUM_GROUPS);
++    const int end = (int) ((GROUP_ID+1)*((mm_long) NUM_ATOMS)/KE_NUM_GROUPS);
++#endif
+     mixed sum = 0;
+     for (int index = start+LOCAL_ID; index < end; index += LOCAL_SIZE) {
+         mixed4 v = velm[index];
+@@ -1157,17 +1161,23 @@ KERNEL void computeKineticEnergy(GLOBAL mixed4* RESTRICT velm, GLOBAL mixed* RES
+         if (LOCAL_ID%(i*2) == 0 && LOCAL_ID+i < KE_WORK_GROUP_SIZE)
+             tempBuffer[LOCAL_ID] += tempBuffer[LOCAL_ID+i];
+     }
+-    if (LOCAL_ID == 0)
+-        partialSums[GROUP_ID] = tempBuffer[0];
++    if (LOCAL_ID == 0) {
++#if KE_NUM_GROUPS == 1
++        *result = 0.5f*tempBuffer[0];
++#else
++        result[GROUP_ID] = tempBuffer[0];
++#endif
++    }
+ }
+ 
+ /**
+- * Second pass: a single work group adds up the partial sums in a fixed order.
++ * Second pass of the kinetic energy (only used when KE_NUM_GROUPS > 1): a single work group adds up the partial
++ * sums in a fixed order.
+  */
+-KERNEL void sumKineticEnergy(GLOBAL const mixed* RESTRICT partialSums, int numPartialSums, GLOBAL mixed* RESTRICT result) {
++KERNEL void sumKineticEnergy(GLOBAL const mixed* RESTRICT partialSums, GLOBAL mixed* RESTRICT result) {
+     LOCAL mixed tempBuffer[KE_WORK_GROUP_SIZE];
+     mixed sum = 0;
+-    for (int index = LOCAL_ID; index < numPartialSums; index += LOCAL_SIZE)
++    for (int index = LOCAL_ID; index < KE_NUM_GROUPS; index += LOCAL_SIZE)
+         sum += partialSums[index];
+     tempBuffer[LOCAL_ID] = sum;
+     for (int i = 1; i < KE_WORK_GROUP_SIZE; i *= 2) {
+-- 
+2.39.5
+

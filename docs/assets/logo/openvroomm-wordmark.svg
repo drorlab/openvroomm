@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="292" height="41" viewBox="34 172 292 41">
+  <g id="wordmark" aria-label="OpenVrooMM" transform="translate(40 174) skewX(-6)" fill="none" stroke="#192c32" stroke-width="4.7" stroke-linejoin="round" stroke-linecap="round">
+    <path transform="translate(0 0)" d="M14 1C6 1 2 6 2 14S6 27 14 27S26 22 26 14S22 1 14 1Z"/>
+    <path transform="translate(33 0)" d="M2 35V9M2 17C2 12 5 8 11 8C17 8 20 12 20 17.5S17 27 11 27S2 23 2 18"/>
+    <path transform="translate(60 0)" d="M18.5 24C16 26.5 13 27 10 27C4 27 1 23 1 17.5S4.5 8 10.5 8S20 12 19.5 17H2"/>
+    <path transform="translate(87 0)" d="M2 27V9M2 16Q3 8 11 8Q19 8 19 16V27"/>
+    <path transform="translate(114 0)" stroke="#a4391d" d="M0 1L11 27H13L25 1"/>
+    <path transform="translate(145 0)" stroke="#a4391d" d="M1 27V9M1 18Q2 8 13 8"/>
+    <path transform="translate(164 0)" stroke="#a4391d" d="M10.5 8C4.5 8 1 12 1 17.5S4.5 27 10.5 27S20 23 20 17.5S16.5 8 10.5 8Z"/>
+    <path transform="translate(191 0)" stroke="#a4391d" d="M10.5 8C4.5 8 1 12 1 17.5S4.5 27 10.5 27S20 23 20 17.5S16.5 8 10.5 8Z"/>
+    <path transform="translate(220 0)" d="M1 27V1H2L14 17L26 1H27V27"/>
+    <path transform="translate(256 0)" d="M1 27V1H2L14 17L26 1H27V27"/>
+  </g>
+</svg>

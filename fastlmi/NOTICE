@@ -1,0 +1,25 @@
+FastLMI
+
+This package contains the LangevinMiddleIntegrator implementation from the NVIDIA
+cuPotential OpenMM plugin, release v0.3.5 (https://github.com/NVIDIA/cuPotential,
+plugins/openmm/cpp), Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES,
+licensed under the Apache License, Version 2.0 (see LICENSE). Portions follow OpenMM
+(MIT; Copyright (c) 2008-2025 Stanford University and the Authors) as noted in the
+file headers. fltflt.hpp is from NVIDIA MatX under the BSD-3-Clause license.
+
+Modifications (2026-11-19): extracted the integrator from the plugin and built it
+without the proprietary cuPotential runtime (libcupo); renamed the namespace
+NvOpenMM -> FastLMI, the kernel registry name and the CUPO_PLUGIN_* environment
+variables (now FASTLMI_*); removed the whole-step CUDA graph and the force-reuse hook
+for the plugin's own barostat, both of which depend on the plugin's NonbondedForce /
+MonteCarloBarostat; reduced the kernel factory to the integrator kernel.
+
+Modifications (2026-12-03): added XmlSerializer support (serialization/, new files) and
+LangevinMiddleIntegrator.cast in the Python API (python/fastlmi.i, python/fastlmi/__init__.py).
+
+Modifications (2026-12, cleanup): removed the remaining whole-step-graph code paths and
+members (never enabled in FastLMI) and unused includes from
+platforms/cuda/src/CudaLangevinMiddleKernel.cu and .hpp; the eager-path warning now starts
+"FastLMI warning:". Modified files carry a one-line note below their SPDX header.
+
+The upstream NOTICE / third-party list is kept as NOTICE.cuPotential.

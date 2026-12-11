@@ -1,0 +1,29 @@
+openvroomm
+Copyright (c) 2026 Daniel D. Richman
+
+Unless a file or directory says otherwise, this repository is licensed under the
+MIT License (see LICENSE). The following parts are under their own licenses.
+
+fastlmi/
+  Derived from the LangevinMiddleIntegrator of NVIDIA's cuPotential OpenMM
+  plugin v0.3.5 (https://github.com/NVIDIA/cuPotential), Copyright (c) 2025-2026
+  NVIDIA CORPORATION & AFFILIATES. Apache License 2.0: see fastlmi/LICENSE,
+  fastlmi/NOTICE (the modifications) and fastlmi/NOTICE.cuPotential (the upstream
+  notice). It does not use or include the proprietary cuPotential runtime.
+
+fastlmi/platforms/cuda/src/fltflt.hpp
+  From NVIDIA MatX, Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+  BSD 3-Clause License (in the file header).
+
+vroommnb/platforms/reference/src/third_party/pocketfft_hdronly.h
+  pocketfft (C++ header-only version), Copyright (C) 2010-2024 Max-Planck-Society,
+  (C) 2019-2020 Peter Bell, and others named in the file header. BSD 3-Clause
+  License: see LICENSE.pocketfft.md in the same directory.
+
+patches/
+  Changes to OpenMM 8.6.1 (https://github.com/openmm/openmm). They are
+  distributed under the licenses of the OpenMM files they modify (MIT, or LGPL
+  for the CUDA/OpenCL/HIP platform code): see docs-source/licenses/ in OpenMM.
+
+OpenMM itself is not included in this repository. conda/build_channel.sh
+downloads it from GitHub when building.

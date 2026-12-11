@@ -1,0 +1,277 @@
+From 431f3fe14d67dea883cdbd62d217f8b8b5acfbd6 Mon Sep 17 00:00:00 2001
+From: "Daniel D. Richman" <ddrichma@stanford.edu>
+Date: Fri, 4 Dec 2026 07:09:32 +0000
+Subject: [PATCH 3/5] Don't compute kinetic energy when Monte Carlo barostats
+ evaluate the potential energy
+
+The barostats called Context::getState(State::Energy), which also computes
+the kinetic energy (and, for integrators whose kineticEnergyRequiresForce()
+is true, the forces). Call ContextImpl::calcForcesAndEnergy(false, true, groups)
+instead. Because getState() used to make CustomIntegrator discard its cached
+forces, call ContextImpl::systemChanged() after restoring coordinates.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../src/MonteCarloAnisotropicBarostatImpl.cpp | 10 ++++++----
+ openmmapi/src/MonteCarloBarostatImpl.cpp      | 10 ++++++----
+ .../src/MonteCarloFlexibleBarostatImpl.cpp    | 19 ++++++++++++-------
+ .../src/MonteCarloMembraneBarostatImpl.cpp    | 10 ++++++----
+ 4 files changed, 30 insertions(+), 19 deletions(-)
+
+diff --git a/openmmapi/src/MonteCarloAnisotropicBarostatImpl.cpp b/openmmapi/src/MonteCarloAnisotropicBarostatImpl.cpp
+index 5d3ab7b54..9741b0a82 100644
+--- a/openmmapi/src/MonteCarloAnisotropicBarostatImpl.cpp
++++ b/openmmapi/src/MonteCarloAnisotropicBarostatImpl.cpp
+@@ -70,7 +70,7 @@ void MonteCarloAnisotropicBarostatImpl::updateContextState(ContextImpl& context,
+     // Compute the current potential energy.
+     
+     int groups = context.getIntegrator().getIntegrationForceGroups();
+-    double initialEnergy = context.getOwner().getState(State::Energy, false, groups).getPotentialEnergy();
++    double initialEnergy = context.calcForcesAndEnergy(false, true, groups);
+     double pressure;
+     
+     // Choose which axis to modify at random.
+@@ -118,7 +118,7 @@ void MonteCarloAnisotropicBarostatImpl::updateContextState(ContextImpl& context,
+         numberOfScaledParticles = context.getMolecules().size();
+     else
+         numberOfScaledParticles = context.getSystem().getNumParticles();
+-    double finalEnergy = context.getOwner().getState(State::Energy, false, groups).getPotentialEnergy();
++    double finalEnergy = context.calcForcesAndEnergy(false, true, groups);
+     double kT = BOLTZ*context.getParameter(MonteCarloAnisotropicBarostat::Temperature());
+     double w = finalEnergy-initialEnergy + pressure*deltaVolume - numberOfScaledParticles*kT*log(newVolume/volume);
+     if (w > 0 && SimTKOpenMMUtilities::getUniformlyDistributedRandomNumber() > exp(-w/kT)) {
+@@ -126,6 +126,7 @@ void MonteCarloAnisotropicBarostatImpl::updateContextState(ContextImpl& context,
+         
+         context.getOwner().setPeriodicBoxVectors(box[0], box[1], box[2]);
+         kernel.getAs<ApplyMonteCarloBarostatKernel>().restoreCoordinates(context);
++        context.systemChanged(); // The energy evaluations may have overwritten forces the integrator has cached.
+     }
+     else {
+         numAccepted[axis]++;
+@@ -178,7 +179,7 @@ Vec3 MonteCarloAnisotropicBarostatImpl::computeCurrentPressure(ContextImpl& cont
+         scale1[axis] = 1.0+delta;
+         context.getOwner().setPeriodicBoxVectors(box[0]*scale1[0], box[1]*scale1[1], box[2]*scale1[2]);
+         kernel.getAs<ApplyMonteCarloBarostatKernel>().scaleCoordinates(context, scale1[0], scale1[1], scale1[2]);
+-        double energy1 = context.getOwner().getState(State::Energy, false, groups).getPotentialEnergy();
++        double energy1 = context.calcForcesAndEnergy(false, true, groups);
+ 
+         // Compute the second energy.
+ 
+@@ -186,7 +187,7 @@ Vec3 MonteCarloAnisotropicBarostatImpl::computeCurrentPressure(ContextImpl& cont
+         scale2[axis] = 1.0-delta;
+         context.getOwner().setPeriodicBoxVectors(box[0]*scale2[0], box[1]*scale2[1], box[2]*scale2[2]);
+         kernel.getAs<ApplyMonteCarloBarostatKernel>().scaleCoordinates(context, scale2[0]/scale1[0], scale2[1]/scale1[1], scale2[2]/scale1[2]);
+-        double energy2 = context.getOwner().getState(State::Energy, false, groups).getPotentialEnergy();
++        double energy2 = context.calcForcesAndEnergy(false, true, groups);
+ 
+         // Reset the box shape.
+ 
+@@ -201,5 +202,6 @@ Vec3 MonteCarloAnisotropicBarostatImpl::computeCurrentPressure(ContextImpl& cont
+     // Restore the context to its original state.
+ 
+     kernel.getAs<ApplyMonteCarloBarostatKernel>().restoreCoordinates(context);
++    context.systemChanged();
+     return pressure;
+ }
+diff --git a/openmmapi/src/MonteCarloBarostatImpl.cpp b/openmmapi/src/MonteCarloBarostatImpl.cpp
+index 2a9bcc751..f12ec35b3 100644
+--- a/openmmapi/src/MonteCarloBarostatImpl.cpp
++++ b/openmmapi/src/MonteCarloBarostatImpl.cpp
+@@ -66,7 +66,7 @@ void MonteCarloBarostatImpl::updateContextState(ContextImpl& context, bool& forc
+     // Compute the current potential energy.
+ 
+     int groups = context.getIntegrator().getIntegrationForceGroups();
+-    double initialEnergy = context.getOwner().getState(State::Energy, false, groups).getPotentialEnergy();
++    double initialEnergy = context.calcForcesAndEnergy(false, true, groups);
+ 
+     // Modify the periodic box size.
+ 
+@@ -87,7 +87,7 @@ void MonteCarloBarostatImpl::updateContextState(ContextImpl& context, bool& forc
+         numberOfScaledParticles = context.getMolecules().size();
+     else
+         numberOfScaledParticles = context.getSystem().getNumParticles();
+-    double finalEnergy = context.getOwner().getState(State::Energy, false, groups).getPotentialEnergy();
++    double finalEnergy = context.calcForcesAndEnergy(false, true, groups);
+     double pressure = context.getParameter(MonteCarloBarostat::Pressure())*(AVOGADRO*1e-25);
+     double kT = BOLTZ*context.getParameter(MonteCarloBarostat::Temperature());
+     double w = finalEnergy-initialEnergy + pressure*deltaVolume - numberOfScaledParticles*kT*log(newVolume/volume);
+@@ -96,6 +96,7 @@ void MonteCarloBarostatImpl::updateContextState(ContextImpl& context, bool& forc
+ 
+         context.getOwner().setPeriodicBoxVectors(box[0], box[1], box[2]);
+         kernel.getAs<ApplyMonteCarloBarostatKernel>().restoreCoordinates(context);
++        context.systemChanged(); // The energy evaluations may have overwritten forces the integrator has cached.
+     }
+     else {
+         numAccepted++;
+@@ -138,19 +139,20 @@ double MonteCarloBarostatImpl::computeCurrentPressure(ContextImpl& context) {
+     double scale1 = 1.0+delta;
+     context.getOwner().setPeriodicBoxVectors(box[0]*scale1, box[1]*scale1, box[2]*scale1);
+     kernel.getAs<ApplyMonteCarloBarostatKernel>().scaleCoordinates(context, scale1, scale1, scale1);
+-    double energy1 = context.getOwner().getState(State::Energy, false, groups).getPotentialEnergy();
++    double energy1 = context.calcForcesAndEnergy(false, true, groups);
+ 
+     // Compute the second energy.
+ 
+     double scale2 = 1.0-delta;
+     context.getOwner().setPeriodicBoxVectors(box[0]*scale2, box[1]*scale2, box[2]*scale2);
+     kernel.getAs<ApplyMonteCarloBarostatKernel>().scaleCoordinates(context, scale2/scale1, scale2/scale1, scale2/scale1);
+-    double energy2 = context.getOwner().getState(State::Energy, false, groups).getPotentialEnergy();
++    double energy2 = context.calcForcesAndEnergy(false, true, groups);
+ 
+     // Restore the context to its original state.
+ 
+     context.getOwner().setPeriodicBoxVectors(box[0], box[1], box[2]);
+     kernel.getAs<ApplyMonteCarloBarostatKernel>().restoreCoordinates(context);
++    context.systemChanged();
+ 
+     // Compute the pressure.
+ 
+diff --git a/openmmapi/src/MonteCarloFlexibleBarostatImpl.cpp b/openmmapi/src/MonteCarloFlexibleBarostatImpl.cpp
+index 98597594f..ff4c602e6 100644
+--- a/openmmapi/src/MonteCarloFlexibleBarostatImpl.cpp
++++ b/openmmapi/src/MonteCarloFlexibleBarostatImpl.cpp
+@@ -66,7 +66,7 @@ void MonteCarloFlexibleBarostatImpl::updateContextState(ContextImpl& context, bo
+     // Compute the current potential energy.
+ 
+     int groups = context.getIntegrator().getIntegrationForceGroups();
+-    double initialEnergy = context.getOwner().getState(State::Energy, false, groups).getPotentialEnergy();
++    double initialEnergy = context.calcForcesAndEnergy(false, true, groups);
+     double pressure = context.getParameter(MonteCarloFlexibleBarostat::Pressure())*(AVOGADRO*1e-25);
+ 
+     // Generate trial box vectors
+@@ -104,7 +104,7 @@ void MonteCarloFlexibleBarostatImpl::updateContextState(ContextImpl& context, bo
+         numberOfScaledParticles = context.getMolecules().size();
+     else
+         numberOfScaledParticles = context.getSystem().getNumParticles();
+-    double finalEnergy = context.getOwner().getState(State::Energy, false, groups).getPotentialEnergy();
++    double finalEnergy = context.calcForcesAndEnergy(false, true, groups);
+     double kT = BOLTZ*context.getParameter(MonteCarloFlexibleBarostat::Temperature());
+     double w0 = finalEnergy-initialEnergy;
+     double w1 = pressure*(newVolume-volume);
+@@ -116,6 +116,7 @@ void MonteCarloFlexibleBarostatImpl::updateContextState(ContextImpl& context, bo
+ 
+         context.getOwner().setPeriodicBoxVectors(box[0], box[1], box[2]);
+         kernel.getAs<ApplyMonteCarloBarostatKernel>().restoreCoordinates(context);
++        context.systemChanged(); // The energy evaluations may have overwritten forces the integrator has cached.
+     }
+     else {
+         numAccepted++;
+@@ -164,6 +165,7 @@ void MonteCarloFlexibleBarostatImpl::computeCurrentPressure(ContextImpl& context
+     // Restore the context to its original state.
+ 
+     kernel.getAs<ApplyMonteCarloBarostatKernel>().restoreCoordinates(context);
++    context.systemChanged();
+ }
+ 
+ void MonteCarloFlexibleBarostatImpl::computeStressTensor(ContextImpl& context, vector<double>& stress, bool includeKinetic) {
+@@ -184,8 +186,10 @@ void MonteCarloFlexibleBarostatImpl::computeStressTensor(ContextImpl& context, v
+             stress[component] += -2.0*ke[component]/volume/(AVOGADRO*1e-25);
+     }
+ 
+-    if (includeKinetic)
++    if (includeKinetic) {
+         kernel.getAs<ApplyMonteCarloBarostatKernel>().restoreCoordinates(context);
++        context.systemChanged();
++    }
+ }
+ 
+ double MonteCarloFlexibleBarostatImpl::computePressureComponent(ContextImpl& context, double delta, int component) {
+@@ -222,7 +226,7 @@ double MonteCarloFlexibleBarostatImpl::computePressureComponent(ContextImpl& con
+     }
+     newBox[scaleVec][scaleComponent] *= 1.0+delta;
+     setBoxVectors(context, newBox[0], newBox[1], newBox[2]);
+-    double energy1 = context.getOwner().getState(State::Energy, false, groups).getPotentialEnergy();
++    double energy1 = context.calcForcesAndEnergy(false, true, groups);
+ 
+     // Compute the second energy.
+ 
+@@ -232,7 +236,7 @@ double MonteCarloFlexibleBarostatImpl::computePressureComponent(ContextImpl& con
+     }
+     newBox[scaleVec][scaleComponent] = box[scaleVec][scaleComponent]*(1.0-delta);
+     setBoxVectors(context, newBox[0], newBox[1], newBox[2]);
+-    double energy2 = context.getOwner().getState(State::Energy, false, groups).getPotentialEnergy();
++    double energy2 = context.calcForcesAndEnergy(false, true, groups);
+ 
+     // Reset the box shape.
+ 
+@@ -289,7 +293,7 @@ double MonteCarloFlexibleBarostatImpl::computeStressComponent(ContextImpl& conte
+         shear[shearIndex] = delta;
+     setBoxVectors(context, plusBox[0], plusBox[1], plusBox[2]);
+     kernel.getAs<ApplyMonteCarloBarostatKernel>().scaleCoordinates(context, scale[0], scale[1], scale[2], shear[0], shear[1], shear[2]);
+-    double energyPlus = context.getOwner().getState(State::Energy, false, groups).getPotentialEnergy();
++    double energyPlus = context.calcForcesAndEnergy(false, true, groups);
+ 
+     // Apply the strain that carries the +delta state to the -delta state, and evaluate again.
+ 
+@@ -301,11 +305,12 @@ double MonteCarloFlexibleBarostatImpl::computeStressComponent(ContextImpl& conte
+         shear[shearIndex] = -2.0*delta;
+     setBoxVectors(context, minusBox[0], minusBox[1], minusBox[2]);
+     kernel.getAs<ApplyMonteCarloBarostatKernel>().scaleCoordinates(context, scale[0], scale[1], scale[2], shear[0], shear[1], shear[2]);
+-    double energyMinus = context.getOwner().getState(State::Energy, false, groups).getPotentialEnergy();
++    double energyMinus = context.calcForcesAndEnergy(false, true, groups);
+ 
+     // Restore the original coordinates and box.
+ 
+     kernel.getAs<ApplyMonteCarloBarostatKernel>().restoreCoordinates(context);
++    context.systemChanged();
+     context.getOwner().setPeriodicBoxVectors(box[0], box[1], box[2]);
+ 
+     return (energyPlus-energyMinus)/(volume*2*delta);
+diff --git a/openmmapi/src/MonteCarloMembraneBarostatImpl.cpp b/openmmapi/src/MonteCarloMembraneBarostatImpl.cpp
+index f87b07dde..ca8a884fc 100644
+--- a/openmmapi/src/MonteCarloMembraneBarostatImpl.cpp
++++ b/openmmapi/src/MonteCarloMembraneBarostatImpl.cpp
+@@ -68,7 +68,7 @@ void MonteCarloMembraneBarostatImpl::updateContextState(ContextImpl& context, bo
+     // Compute the current potential energy.
+     
+     int groups = context.getIntegrator().getIntegrationForceGroups();
+-    double initialEnergy = context.getOwner().getState(State::Energy, false, groups).getPotentialEnergy();
++    double initialEnergy = context.calcForcesAndEnergy(false, true, groups);
+     double pressure = context.getParameter(MonteCarloMembraneBarostat::Pressure())*(AVOGADRO*1e-25);
+     double tension = context.getParameter(MonteCarloMembraneBarostat::SurfaceTension())*(AVOGADRO*1e-25);
+     
+@@ -119,7 +119,7 @@ void MonteCarloMembraneBarostatImpl::updateContextState(ContextImpl& context, bo
+         numberOfScaledParticles = context.getMolecules().size();
+     else
+         numberOfScaledParticles = context.getSystem().getNumParticles();
+-    double finalEnergy = context.getOwner().getState(State::Energy, false, groups).getPotentialEnergy();
++    double finalEnergy = context.calcForcesAndEnergy(false, true, groups);
+     double kT = BOLTZ*context.getParameter(MonteCarloMembraneBarostat::Temperature());
+     double w = finalEnergy-initialEnergy + pressure*deltaVolume - tension*deltaArea - numberOfScaledParticles*kT*log(newVolume/volume);
+     if (w > 0 && SimTKOpenMMUtilities::getUniformlyDistributedRandomNumber() > exp(-w/kT)) {
+@@ -127,6 +127,7 @@ void MonteCarloMembraneBarostatImpl::updateContextState(ContextImpl& context, bo
+         
+         context.getOwner().setPeriodicBoxVectors(box[0], box[1], box[2]);
+         kernel.getAs<ApplyMonteCarloBarostatKernel>().restoreCoordinates(context);
++        context.systemChanged(); // The energy evaluations may have overwritten forces the integrator has cached.
+     }
+     else {
+         numAccepted[axis]++;
+@@ -178,7 +179,7 @@ Vec3 MonteCarloMembraneBarostatImpl::computeCurrentPressure(ContextImpl& context
+         scale1[axis] = 1.0+delta;
+         context.getOwner().setPeriodicBoxVectors(box[0]*scale1[0], box[1]*scale1[1], box[2]*scale1[2]);
+         kernel.getAs<ApplyMonteCarloBarostatKernel>().scaleCoordinates(context, scale1[0], scale1[1], scale1[2]);
+-        double energy1 = context.getOwner().getState(State::Energy, false, groups).getPotentialEnergy();
++        double energy1 = context.calcForcesAndEnergy(false, true, groups);
+ 
+         // Compute the second energy.
+ 
+@@ -186,7 +187,7 @@ Vec3 MonteCarloMembraneBarostatImpl::computeCurrentPressure(ContextImpl& context
+         scale2[axis] = 1.0-delta;
+         context.getOwner().setPeriodicBoxVectors(box[0]*scale2[0], box[1]*scale2[1], box[2]*scale2[2]);
+         kernel.getAs<ApplyMonteCarloBarostatKernel>().scaleCoordinates(context, scale2[0]/scale1[0], scale2[1]/scale1[1], scale2[2]/scale1[2]);
+-        double energy2 = context.getOwner().getState(State::Energy, false, groups).getPotentialEnergy();
++        double energy2 = context.calcForcesAndEnergy(false, true, groups);
+ 
+         // Reset the box shape.
+ 
+@@ -201,5 +202,6 @@ Vec3 MonteCarloMembraneBarostatImpl::computeCurrentPressure(ContextImpl& context
+     // Restore the context to its original state.
+ 
+     kernel.getAs<ApplyMonteCarloBarostatKernel>().restoreCoordinates(context);
++    context.systemChanged();
+     return pressure;
+ }
+-- 
+2.39.5
+

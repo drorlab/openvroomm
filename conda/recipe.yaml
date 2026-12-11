@@ -1,0 +1,166 @@
+# CentOS-7-compatible OpenMM + FastLMI + VroommNonbondedForce (prolate PME) for older NVIDIA drivers.
+#   rattler-build build --recipe recipe.yaml -m variants.yaml -c conda-forge --output-dir out
+# (conda/build_channel.sh sets up the layout this expects: recipe.yaml, variants.yaml and the build scripts next to
+# src/openmm, src/fastlmi and src/vroommnb.)
+# openmm: OpenMM 8.6.1 with patches/ applied (neighbour-list padding knob, runtime kernels compiled to cubin,
+# parallel barostat position scaling, barostat energies without the kinetic energy, multi-work-group kinetic-energy
+# reduction). fastlmi 0.3.0 and vroommnb 0.8.0 are built for sm_61..sm_90. openmm has no nvcc device code (its
+# kernels are compiled at run time by NVRTC for the GPU in use).
+context:
+  version: "8.6.1"
+  build_num: 9
+  cuda_archs: "61-real;70-real;75-real;80-real;86-real;89-real;90-real;90-virtual"
+
+recipe:
+  name: openvroomm
+  version: ${{ version }}
+
+build:
+  number: ${{ build_num }}
+
+outputs:
+  - package:
+      name: openmm
+      version: ${{ version }}
+    source:
+      path: src/openmm
+    build:
+      string: vroomm_py${{ python | version_to_buildstring }}_cuda124_h${{ hash }}_${{ build_num }}
+      number: ${{ build_num }}
+      script: build_openmm.sh
+    requirements:
+      build:
+        - ${{ compiler('c') }}
+        - ${{ stdlib('c') }}
+        - ${{ compiler('cxx') }}
+        - ${{ compiler('cuda') }}
+        - cmake >=3.24
+        - make
+        - swig 4.3.*
+        - doxygen
+      host:
+        - python
+        - numpy
+        - pip
+        - setuptools
+        - cython
+        - cuda-version 12.4.*
+        - cuda-cudart-dev
+        - cuda-nvrtc-dev
+        - libcufft-dev
+        - cuda-driver-dev
+        - cuda-profiler-api
+      run:
+        - python
+        - numpy
+        - __glibc >=2.17
+    about:
+      homepage: https://github.com/drorlab/openvroomm
+      summary: OpenMM 8.6.1 with the openvroomm patches (vroomm build)
+      license: MIT AND LGPL-3.0-or-later
+      license_file:
+        - docs-source/licenses/Licenses.txt
+        - docs-source/licenses/LGPL.txt
+        - docs-source/licenses/GPL.txt
+    tests:
+      - python:
+          imports: [openmm]
+          pip_check: false
+
+  - package:
+      name: fastlmi
+      version: 0.3.0
+    source:
+      path: src/fastlmi
+    build:
+      string: py${{ python | version_to_buildstring }}_cuda124_h${{ hash }}_${{ build_num }}
+      number: ${{ build_num }}
+      script:
+        file: build_plugin.sh
+        env:
+          CUDA_ARCHS: ${{ cuda_archs }}
+    requirements:
+      build:
+        - ${{ compiler('c') }}
+        - ${{ stdlib('c') }}
+        - ${{ compiler('cxx') }}
+        - ${{ compiler('cuda') }}
+        - cmake >=3.24
+        - make
+        - swig 4.3.*
+      host:
+        - python
+        - ${{ pin_subpackage('openmm', exact=True) }}
+        - cuda-version 12.4.*
+        - cuda-cudart-dev
+        - cuda-driver-dev
+      run:
+        - python
+        - ${{ pin_subpackage('openmm', exact=True) }}
+    about:
+      homepage: https://github.com/drorlab/openvroomm
+      summary: Fused LangevinMiddle integrator, derived from NVIDIA cuPotential's OpenMM plugin v0.3.5 (https://github.com/NVIDIA/cuPotential)
+      license: Apache-2.0
+      license_file:
+        - LICENSE
+        - NOTICE
+        - NOTICE.cuPotential
+    tests:
+      - python:
+          imports: [fastlmi]
+          pip_check: false
+
+  - package:
+      name: vroommnb
+      version: 0.8.2
+    source:
+      path: src/vroommnb
+    build:
+      string: py${{ python | version_to_buildstring }}_cuda124_h${{ hash }}_${{ build_num }}
+      number: ${{ build_num }}
+      script:
+        file: build_plugin.sh
+        env:
+          CUDA_ARCHS: ${{ cuda_archs }}
+    requirements:
+      build:
+        - ${{ compiler('c') }}
+        - ${{ stdlib('c') }}
+        - ${{ compiler('cxx') }}
+        - ${{ compiler('cuda') }}
+        - cmake >=3.24
+        - make
+        - swig 4.3.*
+      host:
+        - python
+        - ${{ pin_subpackage('openmm', exact=True) }}
+        - cuda-version 12.4.*
+        - cuda-cudart-dev
+        - cuda-driver-dev
+        - libcufft-dev
+      run:
+        - python
+        - ${{ pin_subpackage('openmm', exact=True) }}
+        - ${{ pin_subpackage('fastlmi', exact=True) }}
+        - numpy
+        - scipy
+    about:
+      homepage: https://github.com/drorlab/openvroomm
+      summary: VroommNonbondedForce, a faster nonbonded force and PME for OpenMM
+      license: MIT AND BSD-3-Clause
+      license_file:
+        - LICENSE
+        - platforms/reference/src/third_party/LICENSE.pocketfft.md
+    tests:
+      - python:
+          imports: [vroommnb]
+          pip_check: false
+      - package_contents:
+          files:
+            - lib/plugins/libVroommNBCUDA.so
+            - lib/plugins/libVroommNBReference.so
+      # the Reference/CPU kernel (no GPU needed): two charges, erfc only -> 23.5139 kJ/mol
+      - script:
+          - python -c "import openmm as mm, vroommnb as cp; s = mm.System(); [s.addParticle(1.0) for _ in range(2)]; f = cp.VroommNonbondedForce(0.9, 0.9, 3.0); [f.addParticle(0.5, 0) for _ in range(2)]; f.setTypeTable(1, [0.0], [0.0]); s.addForce(f); s.setDefaultPeriodicBoxVectors(mm.Vec3(3, 0, 0), mm.Vec3(0, 3, 0), mm.Vec3(0, 0, 3)); c = mm.Context(s, mm.VerletIntegrator(0.001), mm.Platform.getPlatformByName('CPU')); c.setPositions([mm.Vec3(0, 0, 0), mm.Vec3(0.3, 0, 0)]); e = c.getState(getEnergy=True).getPotentialEnergy()._value; assert abs(e - 23.513875) < 1e-4, e"
+        requirements:
+          run: [python]

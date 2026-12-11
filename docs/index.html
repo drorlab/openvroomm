@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Documentation and benchmarks for OpenVrooMM, which accelerates CHARMM and AMBER molecular dynamics in OpenMM on NVIDIA GPUs.">
+  <title>OpenVrooMM · Faster molecular dynamics with OpenMM</title>
+  <link rel="icon" type="image/svg+xml" href="assets/logo/openvroomm-icon.svg">
+  <link rel="stylesheet" href="assets/site.css">
+  <script src="assets/gpu-benchmark-carousel.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="wordmark" href="./" aria-current="page"><img src="assets/logo/openvroomm-wordmark.svg" width="292" height="41" alt="OpenVrooMM"></a>
+      <nav class="site-nav" aria-label="Main navigation">
+        <a href="getting-started.html">Get started</a>
+        <a href="usage.html">Usage</a>
+        <a href="how-it-works.html">How it works</a>
+        <a href="benchmarks/">Benchmarks</a>
+        <a class="github-link" href="https://github.com/drorlab/openvroomm">
+          <img src="assets/github.svg" width="16" height="16" alt="">GitHub
+        </a>
+      </nav>
+    </div>
+  </header>
+  <main id="main">
+    <section class="hero">
+      <div class="wrap hero-inner">
+        <div class="hero-intro">
+          <h1>Faster molecular dynamics</h1>
+          <h2 class="hero-subheading"><span>2–3×</span> speedup over stock OpenMM</h2>
+          <p>OpenVrooMM accelerates CHARMM and AMBER molecular dynamics on NVIDIA GPUs. It supports aqueous and membrane systems in rectangular or triclinic boxes, including enhanced sampling with OpenFE and AToM-OpenMM.</p>
+          <div class="actions">
+            <div class="action-row">
+              <a class="button" href="#quick-start">Get started</a>
+              <a class="button button-secondary" href="benchmarks/">Compare benchmarks</a>
+            </div>
+            <a class="button button-secondary" href="how-it-works.html">How it works</a>
+          </div>
+        </div>
+        <div class="hero-visual">
+          <img class="hero-logo" src="assets/logo/openvroomm-logo-horizontal.svg" width="438" height="66" alt="OpenVrooMM">
+          <div class="hero-benchmark" data-benchmark-carousel role="region" aria-label="GPU benchmark comparison">
+            <div class="benchmark-slides">
+              <img data-slide aria-hidden="false" src="assets/gpu-benchmark-panels.svg#rtx-3090" width="1040" height="734" alt="RTX 3090 benchmark comparing speedup and throughput for HCAR2 and HCAR2 + Gi across OpenVrooMM default and strict pair lists, stock OpenMM, and Amber 26.">
+              <img data-slide aria-hidden="true" inert hidden src="assets/gpu-benchmark-panels.svg#rtx-4090" width="1040" height="734" alt="RTX 4090 benchmark comparing speedup and throughput for HCAR2 and HCAR2 + Gi across OpenVrooMM default and strict pair lists and stock OpenMM.">
+            </div>
+            <div class="benchmark-dots" role="group" aria-label="Select a GPU" hidden>
+              <button type="button" data-slide-dot aria-label="RTX 3090" aria-pressed="true"></button>
+              <button type="button" data-slide-dot aria-label="RTX 4090" aria-pressed="false"></button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+    <section id="quick-start" class="wrap quick-start" aria-labelledby="quick-start-heading">
+      <h2 id="quick-start-heading">Quickstart</h2>
+      <section>
+        <h3>Install Open<span class="brand-accent">Vroo</span>MM</h3>
+        <p>Install <code>openvroomm</code> from PyPI (Python 3.11 or 3.12) in a fresh Linux x86-64 virtual environment with glibc 2.17 or newer. Pip installs the CUDA 12.4 libraries. Use an NVIDIA GPU from Pascal onward and driver R550 or newer.</p>
+        <pre class="terminal"><code><span class="code-prompt" aria-hidden="true" data-prompt="$"></span><span class="code-command">python3.12</span> <span class="code-option">-m</span> venv .venv
+<span class="code-prompt" aria-hidden="true" data-prompt="$"></span><span class="code-command">source</span> .venv/bin/activate
+<span class="code-prompt" aria-hidden="true" data-prompt="$"></span><span class="code-command">python</span> <span class="code-option">-m</span> pip install <span class="code-string">openvroomm</span>
+<span class="code-prompt" aria-hidden="true" data-prompt="$"></span><span class="code-command">python</span> <span class="code-option">-m</span> openmm.testInstallation</code></pre>
+        <p><a href="getting-started.html">Installation requirements and source build instructions</a></p>
+      </section>
+      <section id="first-run">
+        <h3>Run your first MD simulation</h3>
+        <p>With the virtual environment active, run the bundled GPCR example: the HCAR2 receptor in a POPC membrane (CHARMM36m, 67k atoms, 4 fs with hydrogen mass repartitioning). If you already have a checkout, run <code>python simulate_gpcr.py</code> from its <code>examples/</code> directory.</p>
+        <pre class="terminal"><code><span class="code-prompt" aria-hidden="true" data-prompt="$"></span><span class="code-command">git</span> clone https://github.com/drorlab/openvroomm.git
+<span class="code-prompt" aria-hidden="true" data-prompt="$"></span><span class="code-command">cd</span> openvroomm/examples
+<span class="code-prompt" aria-hidden="true" data-prompt="$"></span><span class="code-command">python</span> simulate_gpcr.py
+<span class="code-prompt" aria-hidden="true" data-prompt="$"></span><span class="code-command">python</span> simulate_gpcr.py <span class="code-option">--stock</span></code></pre>
+        <p>Each run takes 10,000 steps (40 ps), reports ns/day and writes <code>gpcr.dcd</code>; <code>--stock</code> runs the same simulation in stock OpenMM. The first accelerated run spends a minute or two choosing the pair-list settings (cached afterwards).</p>
+        <details>
+          <summary>View <code>simulate_pdb.py</code></summary>
+          <pre><code><span class="code-comment"># Adapted from OpenMM 8.6.1's examples/python-examples/simulatePdb.py (MIT, see OPENMM_LICENSE.txt).</span>
+<span class="code-comment"># The only changes: `import vroommnb`, and accelerate_simulation() after the stock minimization.</span>
+<span class="code-keyword">from</span> openmm.app <span class="code-keyword">import</span> *
+<span class="code-keyword">from</span> openmm <span class="code-keyword">import</span> *
+<span class="code-keyword">from</span> openmm.unit <span class="code-keyword">import</span> *
+<span class="code-keyword">from</span> sys <span class="code-keyword">import</span> stdout
+<span class="code-keyword">import</span> vroommnb
+
+pdb = <span class="code-command">PDBFile</span>(<span class="code-string">'input.pdb'</span>)
+forcefield = <span class="code-command">ForceField</span>(<span class="code-string">'amber19-all.xml'</span>, <span class="code-string">'amber19/tip3pfb.xml'</span>)
+system = forcefield.<span class="code-command">createSystem</span>(pdb.topology, nonbondedMethod=PME, nonbondedCutoff=1*nanometer, constraints=HBonds)
+integrator = <span class="code-command">LangevinMiddleIntegrator</span>(300*kelvin, 1/picosecond, 0.004*picoseconds)
+simulation = <span class="code-command">Simulation</span>(pdb.topology, system, integrator)
+simulation.context.<span class="code-command">setPositions</span>(pdb.positions)
+simulation.<span class="code-command">minimizeEnergy</span>()                              <span class="code-comment"># with stock OpenMM, before accelerating</span>
+simulation = vroommnb.<span class="code-command">accelerate_simulation</span>(simulation)  <span class="code-comment"># VroommNonbondedForce + FastLMI, CUDA</span>
+simulation.reporters.<span class="code-command">append</span>(<span class="code-command">DCDReporter</span>(<span class="code-string">'output.dcd'</span>, 1000))
+simulation.reporters.<span class="code-command">append</span>(<span class="code-command">StateDataReporter</span>(stdout, 1000, step=<span class="code-keyword">True</span>, potentialEnergy=<span class="code-keyword">True</span>, temperature=<span class="code-keyword">True</span>))
+simulation.<span class="code-command">step</span>(10000)
+</code></pre>
+        </details>
+      </section>
+      <section>
+        <h3>Accelerate an existing simulation</h3>
+        <p>Pass your OpenMM <code>app.Simulation</code> to OpenVrooMM and continue running it as usual.</p>
+        <pre class="terminal"><code><span class="code-prompt" aria-hidden="true" data-prompt="&gt;&gt;&gt;"></span><span class="code-keyword">import</span> <strong>vroommnb</strong>
+<span class="code-prompt" aria-hidden="true" data-prompt="&gt;&gt;&gt;"></span>simulation = <strong class="code-command">vroommnb.accelerate_simulation(simulation)</strong></code></pre>
+        <p><a href="usage.html">System conversion and pair-list settings</a></p>
+      </section>
+    </section>
+    <section class="wrap home-docs" aria-labelledby="documentation">
+      <h2 id="documentation">Documentation</h2>
+      <div class="doc-links">
+        <a href="how-it-works.html"><strong>How it works</strong><span>Explore the nonbonded kernels, fused integrator, and GPU step timeline.</span></a>
+        <a href="benchmarks/"><strong>Compare Benchmarks</strong><span>Compare OpenVrooMM and stock OpenMM throughput across systems and workloads.</span></a>
+        <a href="usage.html#free-energy"><strong>Free-energy workflows</strong><span>Run OpenFE and AToM-OpenMM workflows with supported alchemical forces.</span></a>
+        <a href="benchmarks/methodology.html"><strong>Benchmark methodology</strong><span>See the simulation protocol and how throughput and speedups are calculated.</span></a>
+      </div>
+    </section>
+  </main>
+  <footer class="site-footer"><div class="wrap footer-inner"><span>OpenVrooMM · Dror Lab</span><a href="https://github.com/drorlab/openvroomm">Project repository</a></div></footer>
+</body>
+</html>

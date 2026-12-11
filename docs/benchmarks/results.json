@@ -1,0 +1,178 @@
+{
+  "systems": [
+    {
+      "label": "HCAR2",
+      "atoms": 66696
+    },
+    {
+      "label": "GCGR–POPC",
+      "atoms": 171418
+    },
+    {
+      "label": "HCAR2 + Gi",
+      "atoms": 217201
+    }
+  ],
+  "conditions": [
+    {
+      "mode": "single",
+      "cutoff": 1.2,
+      "rates": {
+        "GCGR–POPC": {
+          "openmm": 258.36898240063556,
+          "fixed": 704.6032162116908,
+          "gromacs": 213.67957338279493,
+          "strict": 596.1620205626109
+        },
+        "HCAR2 + Gi": {
+          "openmm": 223.4837725807725,
+          "fixed": 559.3036328784384,
+          "gromacs": 187.87714052731857,
+          "strict": 507.0999251638533
+        },
+        "HCAR2": {
+          "openmm": 616.3997568287776,
+          "fixed": 1483.7295769772647,
+          "gromacs": 500.05425935973994,
+          "strict": 1245.1049520458917
+        }
+      },
+      "gpu": "RTX 4090",
+      "note": "Mixed precision · Median throughput"
+    },
+    {
+      "mode": "single",
+      "cutoff": 0.9,
+      "rates": {
+        "GCGR–POPC": {
+          "openmm": 345.4380371015137,
+          "fixed": 938.2733370680154,
+          "gromacs": 235.50255536627355,
+          "strict": 807.3551509642068
+        },
+        "HCAR2 + Gi": {
+          "openmm": 302.11061609573267,
+          "fixed": 787.6329150087489,
+          "gromacs": 199.63896310202674,
+          "strict": 678.2549474799721
+        },
+        "HCAR2": {
+          "openmm": 823.2546344512741,
+          "fixed": 1828.0351191003851,
+          "gromacs": 540.2110199296186,
+          "strict": 1628.315145215429
+        }
+      },
+      "gpu": "RTX 4090",
+      "note": "Mixed precision · Median throughput"
+    },
+    {
+      "mode": "pair",
+      "cutoff": 1.2,
+      "rates": {
+        "GCGR–POPC": {
+          "openmm": 246.38207963341796,
+          "strict": 549.7430391913273,
+          "gromacs": 281.42542787623825
+        },
+        "HCAR2 + Gi": {
+          "openmm": 211.73096366826056,
+          "strict": 472.5858730817134,
+          "gromacs": 231.18835245693975
+        },
+        "HCAR2": {
+          "openmm": 579.4632953594597,
+          "strict": 1158.0080507091604,
+          "gromacs": 622.1445809327943
+        }
+      },
+      "gpu": "RTX 4090",
+      "note": "Mixed precision · Median throughput"
+    },
+    {
+      "mode": "pair_mps",
+      "cutoff": 1.2,
+      "rates": {
+        "GCGR–POPC": {
+          "openmm": 318.2119800874792,
+          "strict": 637.5027420884294,
+          "gromacs": 306.2342514643092
+        },
+        "HCAR2 + Gi": {
+          "openmm": 272.20361329314,
+          "strict": 524.2045812483666,
+          "gromacs": 260.2654617339723
+        },
+        "HCAR2": {
+          "openmm": 801.6282721710244,
+          "strict": 1540.77629051429,
+          "gromacs": 762.3995246983822
+        }
+      },
+      "gpu": "RTX 4090",
+      "note": "Mixed precision · Median throughput"
+    },
+    {
+      "gpu": "A40",
+      "mode": "single",
+      "cutoff": 0.9,
+      "rates": {
+        "HCAR2": {
+          "openmm": 381.9,
+          "strict": 774.7,
+          "fixed": 881.7,
+          "amber24": 356.9,
+          "amber26": 353.9
+        },
+        "HCAR2 + Gi": {
+          "openmm": 122.1,
+          "strict": 279.3,
+          "fixed": 321.5,
+          "amber24": 129.6,
+          "amber26": 128.6
+        }
+      }
+    },
+    {
+      "gpu": "RTX 3090",
+      "mode": "single",
+      "cutoff": 0.9,
+      "rates": {
+        "HCAR2": {
+          "openmm": 352.1,
+          "strict": 706.2,
+          "fixed": 825.0,
+          "amber24": 322.4,
+          "amber26": 360.6
+        },
+        "HCAR2 + Gi": {
+          "openmm": 114.1,
+          "strict": 241.1,
+          "fixed": 276.9,
+          "amber24": 105.6,
+          "amber26": 121.2
+        }
+      }
+    },
+    {
+      "gpu": "Titan Xp",
+      "mode": "single",
+      "cutoff": 0.9,
+      "rates": {
+        "HCAR2": {
+          "openmm": 173.2,
+          "strict": 307.3,
+          "fixed": 348.3,
+          "amber24": 207.7,
+          "amber26": 188.9
+        },
+        "HCAR2 + Gi": {
+          "openmm": 56.7,
+          "strict": 101.3,
+          "fixed": 115.3,
+          "amber24": 63.1
+        }
+      }
+    }
+  ]
+}
