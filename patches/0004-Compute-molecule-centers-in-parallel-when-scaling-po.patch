@@ -1,0 +1,253 @@
+From d6fa6397ece7251d6c09d7a1f4ccf9215dadd979 Mon Sep 17 00:00:00 2001
+From: "Daniel D. Richman" <ddrichma@stanford.edu>
+Date: Fri, 4 Dec 2026 07:10:54 +0000
+Subject: [PATCH 4/5] Compute molecule centers in parallel when scaling
+ positions for the barostat
+
+CommonApplyMonteCarloBarostatKernel::scaleCoordinates() used one thread per
+molecule to find the molecule's center and shift its atoms.  A large molecule
+such as a protein was therefore handled by a single thread, which made the
+kernel take ~1 ms for a solvated protein.  Split each molecule into segments of
+at most max(32, ceil(maxMoleculeSize/256)) atoms and use three passes: sum the
+positions of each segment, add the segment sums of each molecule in a fixed
+order and compute its displacement, then shift every atom in parallel.  The
+result is deterministic and the arithmetic stays in the same precision.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../include/openmm/common/CommonKernels.h     |  5 +-
+ platforms/common/src/CommonKernels.cpp        | 78 +++++++++++++-----
+ .../common/src/kernels/monteCarloBarostat.cc  | 81 ++++++++++++-------
+ 3 files changed, 116 insertions(+), 48 deletions(-)
+
+diff --git a/platforms/common/include/openmm/common/CommonKernels.h b/platforms/common/include/openmm/common/CommonKernels.h
+index bc49b20aa..1647446e6 100644
+--- a/platforms/common/include/openmm/common/CommonKernels.h
++++ b/platforms/common/include/openmm/common/CommonKernels.h
+@@ -1384,11 +1384,12 @@ public:
+ private:
+     ComputeContext& cc;
+     bool hasInitializedKernels, rigidMolecules, atomsWereReordered;
+-    int numMolecules, components;
++    int numMolecules, components, numSegmentsTotal, numMoleculeAtoms;
+     ComputeArray savedPositions, savedFloatForces, savedLongForces, savedVelocities;
+     ComputeArray moleculeAtoms, moleculeStartIndex;
++    ComputeArray segmentStart, moleculeSegmentStart, atomMolecule, segmentSums, moleculeShifts;
+     std::vector<ComputeArray> energyBuffers;
+-    ComputeKernel kernel, kineticEnergyKernel;
++    ComputeKernel kernel, segmentSumsKernel, moleculeShiftsKernel, kineticEnergyKernel;
+     std::vector<int> lastAtomOrder;
+     std::vector<mm_int4> lastPosCellOffsets;
+ };
+diff --git a/platforms/common/src/CommonKernels.cpp b/platforms/common/src/CommonKernels.cpp
+index 237e50d8a..6168ef61b 100644
+--- a/platforms/common/src/CommonKernels.cpp
++++ b/platforms/common/src/CommonKernels.cpp
+@@ -4266,6 +4266,8 @@ void CommonApplyMonteCarloBarostatKernel::initialize(const System& system, const
+     defines["WORK_GROUP_SIZE"] = cc.intToString(cc.ThreadBlockSize);
+     defines["COMPONENTS"] = cc.intToString(components);
+     ComputeProgram program = cc.compileProgram(CommonKernelSources::monteCarloBarostat, defines);
++    segmentSumsKernel = program->createKernel("computeSegmentSums");
++    moleculeShiftsKernel = program->createKernel("computeMoleculeShifts");
+     kernel = program->createKernel("scalePositions");
+     kineticEnergyKernel = program->createKernel("computeMolecularKineticEnergy");
+ }
+@@ -4300,20 +4302,57 @@ void CommonApplyMonteCarloBarostatKernel::saveCoordinates(ContextImpl& context)
+         moleculeAtoms.upload(atoms);
+         moleculeStartIndex.upload(startIndex);
+ 
++        // Split each molecule into segments of consecutive atoms, so the molecule centers can be computed
++        // in parallel even when one molecule is very large.  The segment size is chosen so that no molecule
++        // has more than about 256 segments.
++
++        int maxMoleculeSize = 0;
++        for (int i = 0; i < numMolecules; i++)
++            maxMoleculeSize = max(maxMoleculeSize, startIndex[i+1]-startIndex[i]);
++        int segmentSize = max(32, (maxMoleculeSize+255)/256);
++        vector<int> segmentStartVec, moleculeSegmentStartVec(numMolecules+1);
++        vector<int> atomMoleculeVec(moleculeAtoms.getSize());
++        for (int i = 0; i < numMolecules; i++) {
++            moleculeSegmentStartVec[i] = segmentStartVec.size();
++            for (int j = startIndex[i]; j < startIndex[i+1]; j += segmentSize)
++                segmentStartVec.push_back(j);
++            for (int j = startIndex[i]; j < startIndex[i+1]; j++)
++                atomMoleculeVec[j] = i;
++        }
++        int numSegments = segmentStartVec.size();
++        moleculeSegmentStartVec[numMolecules] = numSegments;
++        segmentStartVec.push_back(index);
++        segmentStart.initialize<int>(cc, numSegments+1, "segmentStart");
++        segmentStart.upload(segmentStartVec);
++        moleculeSegmentStart.initialize<int>(cc, numMolecules+1, "moleculeSegmentStart");
++        moleculeSegmentStart.upload(moleculeSegmentStartVec);
++        atomMolecule.initialize<int>(cc, moleculeAtoms.getSize(), "atomMolecule");
++        atomMolecule.upload(atomMoleculeVec);
++        int real4Size = (cc.getUseDoublePrecision() ? sizeof(mm_double4) : sizeof(mm_float4));
++        segmentSums.initialize(cc, max(numSegments, 1), real4Size, "segmentSums");
++        moleculeShifts.initialize(cc, max(numMolecules, 1), real4Size, "moleculeShifts");
++
+         // Initialize the kernel arguments.
+ 
+-        kernel->addArg();
+-        kernel->addArg();
+-        kernel->addArg();
+-        kernel->addArg();
+-        kernel->addArg();
+-        kernel->addArg();
+-        kernel->addArg(numMolecules);
+-        for (int i = 0; i < 5; i++)
+-            kernel->addArg();
++        segmentSumsKernel->addArg(numSegments);
++        segmentSumsKernel->addArg(cc.getPosq());
++        segmentSumsKernel->addArg(moleculeAtoms);
++        segmentSumsKernel->addArg(segmentStart);
++        segmentSumsKernel->addArg(segmentSums);
++        for (int i = 0; i < 6; i++)
++            moleculeShiftsKernel->addArg();
++        moleculeShiftsKernel->addArg(numMolecules);
++        moleculeShiftsKernel->addArg(moleculeStartIndex);
++        moleculeShiftsKernel->addArg(moleculeSegmentStart);
++        moleculeShiftsKernel->addArg(segmentSums);
++        moleculeShiftsKernel->addArg(moleculeShifts);
++        kernel->addArg(index);
+         kernel->addArg(cc.getPosq());
+         kernel->addArg(moleculeAtoms);
+-        kernel->addArg(moleculeStartIndex);
++        kernel->addArg(atomMolecule);
++        kernel->addArg(moleculeShifts);
++        numSegmentsTotal = numSegments;
++        numMoleculeAtoms = index;
+         kineticEnergyKernel->addArg(numMolecules);
+         kineticEnergyKernel->addArg(cc.getVelm());
+         kineticEnergyKernel->addArg(moleculeAtoms);
+@@ -4337,14 +4376,17 @@ void CommonApplyMonteCarloBarostatKernel::scaleCoordinates(ContextImpl& context,
+ 
+     // check if atoms were reordered from energy evaluation before scaling
+     atomsWereReordered |= cc.getAtomsWereReordered();
+-    kernel->setArg(0, (float) scaleX);
+-    kernel->setArg(1, (float) scaleY);
+-    kernel->setArg(2, (float) scaleZ);
+-    kernel->setArg(3, (float) scaleXY);
+-    kernel->setArg(4, (float) scaleXZ);
+-    kernel->setArg(5, (float) scaleYZ);
+-    setPeriodicBoxArgs(cc, kernel, 7);
+-    kernel->execute(numMolecules);
++    moleculeShiftsKernel->setArg(0, (float) scaleX);
++    moleculeShiftsKernel->setArg(1, (float) scaleY);
++    moleculeShiftsKernel->setArg(2, (float) scaleZ);
++    moleculeShiftsKernel->setArg(3, (float) scaleXY);
++    moleculeShiftsKernel->setArg(4, (float) scaleXZ);
++    moleculeShiftsKernel->setArg(5, (float) scaleYZ);
++    if (numMolecules == 0)
++        return;
++    segmentSumsKernel->execute(numSegmentsTotal);
++    moleculeShiftsKernel->execute(numMolecules);
++    kernel->execute(numMoleculeAtoms);
+ }
+ 
+ void CommonApplyMonteCarloBarostatKernel::restoreCoordinates(ContextImpl& context) {
+diff --git a/platforms/common/src/kernels/monteCarloBarostat.cc b/platforms/common/src/kernels/monteCarloBarostat.cc
+index 2947b04b2..43b6c74d5 100644
+--- a/platforms/common/src/kernels/monteCarloBarostat.cc
++++ b/platforms/common/src/kernels/monteCarloBarostat.cc
+@@ -1,44 +1,69 @@
+ /**
+- * Apply an upper triangular deformation to the molecule centers.  When the shear factors
+- * (scaleXY, scaleXZ, scaleYZ) are zero this reduces to scaling each axis independently.
++ * The molecule centers are computed in parallel and deterministically, in three passes, so that a
++ * single large molecule (e.g. a protein) is not handled by a single thread.  The atoms of each molecule
++ * (contiguous in moleculeAtoms) are split into segments of at most a fixed number of atoms.
++ *
++ * First pass: sum the positions of the atoms in each segment.
+  */
++KERNEL void computeSegmentSums(int numSegments, GLOBAL const real4* RESTRICT posq, GLOBAL const int* RESTRICT moleculeAtoms,
++        GLOBAL const int* RESTRICT segmentStart, GLOBAL real4* RESTRICT segmentSums) {
++    for (int index = GLOBAL_ID; index < numSegments; index += GLOBAL_SIZE) {
++        int first = segmentStart[index];
++        int last = segmentStart[index+1];
++        real3 sum = make_real3(0, 0, 0);
++        for (int atom = first; atom < last; atom++) {
++            real4 pos = posq[moleculeAtoms[atom]];
++            sum.x += pos.x;
++            sum.y += pos.y;
++            sum.z += pos.z;
++        }
++        segmentSums[index] = make_real4(sum.x, sum.y, sum.z, 0);
++    }
++}
+ 
+-KERNEL void scalePositions(float scaleX, float scaleY, float scaleZ, float scaleXY, float scaleXZ, float scaleYZ,
+-        int numMolecules, real4 periodicBoxSize,
+-        real4 invPeriodicBoxSize, real4 periodicBoxVecX, real4 periodicBoxVecY, real4 periodicBoxVecZ, GLOBAL real4* RESTRICT posq,
+-        GLOBAL const int* RESTRICT moleculeAtoms, GLOBAL const int* RESTRICT moleculeStartIndex) {
++/**
++ * Second pass: add up the segment sums of each molecule in a fixed order to find its center, then compute
++ * the displacement that applies an upper triangular deformation to the center.  When the shear factors
++ * (scaleXY, scaleXZ, scaleYZ) are zero this reduces to scaling each axis independently.
++ */
++KERNEL void computeMoleculeShifts(float scaleX, float scaleY, float scaleZ, float scaleXY, float scaleXZ, float scaleYZ,
++        int numMolecules, GLOBAL const int* RESTRICT moleculeStartIndex, GLOBAL const int* RESTRICT moleculeSegmentStart,
++        GLOBAL const real4* RESTRICT segmentSums, GLOBAL real4* RESTRICT moleculeShifts) {
+     for (int index = GLOBAL_ID; index < numMolecules; index += GLOBAL_SIZE) {
+-        int first = moleculeStartIndex[index];
+-        int last = moleculeStartIndex[index+1];
+-        int numAtoms = last-first;
+-
+-        // Find the center of each molecule.
+-
++        int numAtoms = moleculeStartIndex[index+1]-moleculeStartIndex[index];
+         real3 center = make_real3(0, 0, 0);
+-        for (int atom = first; atom < last; atom++) {
+-            real4 pos = posq[moleculeAtoms[atom]];
+-            center.x += pos.x;
+-            center.y += pos.y;
+-            center.z += pos.z;
++        for (int segment = moleculeSegmentStart[index]; segment < moleculeSegmentStart[index+1]; segment++) {
++            real4 sum = segmentSums[segment];
++            center.x += sum.x;
++            center.y += sum.y;
++            center.z += sum.z;
+         }
+         real invNumAtoms = RECIP((real) numAtoms);
+         center.x *= invNumAtoms;
+         center.y *= invNumAtoms;
+         center.z *= invNumAtoms;
+-
+-        // Now apply the deformation to the position of the molecule center.
+-
+-        real3 delta;
++        real4 delta;
+         delta.x = center.x*(scaleX-1) + center.y*scaleXY + center.z*scaleXZ;
+         delta.y = center.y*(scaleY-1) + center.z*scaleYZ;
+         delta.z = center.z*(scaleZ-1);
+-        for (int atom = first; atom < last; atom++) {
+-            real4 pos = posq[moleculeAtoms[atom]];
+-            pos.x += delta.x;
+-            pos.y += delta.y;
+-            pos.z += delta.z;
+-            posq[moleculeAtoms[atom]] = pos;
+-        }
++        delta.w = 0;
++        moleculeShifts[index] = delta;
++    }
++}
++
++/**
++ * Third pass: translate every atom by the displacement of its molecule.
++ */
++KERNEL void scalePositions(int numAtoms, GLOBAL real4* RESTRICT posq, GLOBAL const int* RESTRICT moleculeAtoms,
++        GLOBAL const int* RESTRICT atomMolecule, GLOBAL const real4* RESTRICT moleculeShifts) {
++    for (int index = GLOBAL_ID; index < numAtoms; index += GLOBAL_SIZE) {
++        real4 delta = moleculeShifts[atomMolecule[index]];
++        int atom = moleculeAtoms[index];
++        real4 pos = posq[atom];
++        pos.x += delta.x;
++        pos.y += delta.y;
++        pos.z += delta.z;
++        posq[atom] = pos;
+     }
+ }
+ 
+-- 
+2.39.5
+

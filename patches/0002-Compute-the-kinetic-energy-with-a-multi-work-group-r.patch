@@ -1,0 +1,145 @@
+From b23e05663fbffa3e15abb0c0dd99b8fca7ca06e4 Mon Sep 17 00:00:00 2001
+From: "Daniel D. Richman" <ddrichma@stanford.edu>
+Date: Wed, 2 Dec 2026 07:20:56 +0000
+Subject: [PATCH 2/5] Compute the kinetic energy with a multi-work-group
+ reduction
+
+IntegrationUtilities::computeKineticEnergy() summed m*v^2 over all atoms in a
+single work group.  With mixed or double precision the per-atom math is in
+double, which on GPUs with low FP64 throughput made one call take ~0.3 ms for
+a 70k-atom system, on every getState(getEnergy=True).  Sum in two passes
+instead: each work group sums a contiguous range of atoms, then one work group
+adds the partial sums in a fixed order, so the result stays deterministic.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../openmm/common/IntegrationUtilities.h      |  6 ++---
+ platforms/common/src/IntegrationUtilities.cpp | 19 +++++++++++--
+ .../src/kernels/integrationUtilities.cc       | 27 +++++++++++++++++--
+ 3 files changed, 45 insertions(+), 7 deletions(-)
+
+diff --git a/platforms/common/include/openmm/common/IntegrationUtilities.h b/platforms/common/include/openmm/common/IntegrationUtilities.h
+index daa085d2b..ece9d11a7 100644
+--- a/platforms/common/include/openmm/common/IntegrationUtilities.h
++++ b/platforms/common/include/openmm/common/IntegrationUtilities.h
+@@ -143,7 +143,7 @@ protected:
+     ComputeKernel ccmaDirectionsKernel, ccmaPosForceKernel, ccmaVelForceKernel;
+     ComputeKernel ccmaMultiplyKernel, ccmaUpdateKernel, ccmaFullKernel;
+     ComputeKernel vsitePositionKernel, vsiteForceKernel, vsiteSaveForcesKernel;
+-    ComputeKernel randomKernel, timeShiftKernel, kineticEnergyKernel;
++    ComputeKernel randomKernel, timeShiftKernel, kineticEnergyKernel, kineticEnergySumKernel;
+     ComputeArray posDelta;
+     ComputeArray settleAtoms;
+     ComputeArray settleParams;
+@@ -170,8 +170,8 @@ protected:
+     ComputeArray vsiteLocalCoordsPos, vsiteLocalCoordsStartIndex;
+     ComputeArray vsiteSymmetryAtoms, vsiteSymmetryMatrix, vsiteSymmetryOffset, vsiteSymmetryUseBox;
+     ComputeArray vsiteStage;
+-    ComputeArray kineticEnergy;
+-    int randomPos, lastSeed, numVsites, numVsiteStages, keWorkGroupSize;
++    ComputeArray kineticEnergy, kineticEnergyPartialSums;
++    int randomPos, lastSeed, numVsites, numVsiteStages, keWorkGroupSize, keNumGroups;
+     bool hasOverlappingVsites;
+     mm_double2 lastStepSize;
+     struct ShakeCluster;
+diff --git a/platforms/common/src/IntegrationUtilities.cpp b/platforms/common/src/IntegrationUtilities.cpp
+index 1148e699a..fdf51b423 100644
+--- a/platforms/common/src/IntegrationUtilities.cpp
++++ b/platforms/common/src/IntegrationUtilities.cpp
+@@ -114,6 +114,16 @@ IntegrationUtilities::IntegrationUtilities(ComputeContext& context, const System
+     if (keWorkGroupSize > 512)
+         keWorkGroupSize = 512;
+ 
++    // The kinetic energy is summed in two passes: each work group sums a contiguous share of the atoms, then a
++    // single work group adds up the partial sums in a fixed order, so the result is deterministic.
++
++    keNumGroups = min(context.getNumThreadBlocks(), (context.getNumAtoms()+keWorkGroupSize-1)/keWorkGroupSize);
++    keNumGroups = max(keNumGroups, 1);
++    if (context.getUseDoublePrecision() || context.getUseMixedPrecision())
++        kineticEnergyPartialSums.initialize<double>(context, keNumGroups, "kineticEnergyPartialSums");
++    else
++        kineticEnergyPartialSums.initialize<float>(context, keNumGroups, "kineticEnergyPartialSums");
++
+     // Record the set of constraints and how many constraints each atom is involved in.
+ 
+     vector<int> atom1;
+@@ -629,6 +639,7 @@ IntegrationUtilities::IntegrationUtilities(ComputeContext& context, const System
+     randomKernel = program->createKernel("generateRandomNumbers");
+     timeShiftKernel = program->createKernel("timeShiftVelocities");
+     kineticEnergyKernel = program->createKernel("computeKineticEnergy");
++    kineticEnergySumKernel = program->createKernel("sumKineticEnergy");
+ 
+     // Set arguments for virtual site kernels.
+ 
+@@ -792,7 +803,10 @@ IntegrationUtilities::IntegrationUtilities(ComputeContext& context, const System
+     // Set arguments of kinetic energy kernel.
+ 
+     kineticEnergyKernel->addArg(context.getVelm());
+-    kineticEnergyKernel->addArg(kineticEnergy);
++    kineticEnergyKernel->addArg(kineticEnergyPartialSums);
++    kineticEnergySumKernel->addArg(kineticEnergyPartialSums);
++    kineticEnergySumKernel->addArg(keNumGroups);
++    kineticEnergySumKernel->addArg(kineticEnergy);
+ }
+ 
+ void IntegrationUtilities::setNextStepSize(double size) {
+@@ -965,7 +979,8 @@ double IntegrationUtilities::computeKineticEnergy(double timeShift) {
+     
+     // Compute the kinetic energy.
+     
+-    kineticEnergyKernel->execute(keWorkGroupSize, keWorkGroupSize);
++    kineticEnergyKernel->execute(keNumGroups*keWorkGroupSize, keWorkGroupSize);
++    kineticEnergySumKernel->execute(keWorkGroupSize, keWorkGroupSize);
+     
+     // Restore the velocities.
+     
+diff --git a/platforms/common/src/kernels/integrationUtilities.cc b/platforms/common/src/kernels/integrationUtilities.cc
+index 86fce7142..3bc49d048 100644
+--- a/platforms/common/src/kernels/integrationUtilities.cc
++++ b/platforms/common/src/kernels/integrationUtilities.cc
+@@ -1138,10 +1138,15 @@ KERNEL void timeShiftVelocities(GLOBAL mixed4* RESTRICT velm, GLOBAL const mm_lo
+ /**
+  * Compute the total kinetic energy.
+  */
+-KERNEL void computeKineticEnergy(GLOBAL mixed4* RESTRICT velm, GLOBAL mixed* result) {
++/**
++ * First pass of the kinetic energy: each work group sums m*v^2 over a contiguous range of atoms.
++ */
++KERNEL void computeKineticEnergy(GLOBAL mixed4* RESTRICT velm, GLOBAL mixed* RESTRICT partialSums) {
+     LOCAL mixed tempBuffer[KE_WORK_GROUP_SIZE];
++    const int start = (int) (GROUP_ID*((mm_long) NUM_ATOMS)/NUM_GROUPS);
++    const int end = (int) ((GROUP_ID+1)*((mm_long) NUM_ATOMS)/NUM_GROUPS);
+     mixed sum = 0;
+-    for (unsigned int index = LOCAL_ID; index < NUM_ATOMS; index += LOCAL_SIZE) {
++    for (int index = start+LOCAL_ID; index < end; index += LOCAL_SIZE) {
+         mixed4 v = velm[index];
+         if (v.w != 0)
+             sum += (v.x*v.x+v.y*v.y+v.z*v.z)/v.w;
+@@ -1152,6 +1157,24 @@ KERNEL void computeKineticEnergy(GLOBAL mixed4* RESTRICT velm, GLOBAL mixed* res
+         if (LOCAL_ID%(i*2) == 0 && LOCAL_ID+i < KE_WORK_GROUP_SIZE)
+             tempBuffer[LOCAL_ID] += tempBuffer[LOCAL_ID+i];
+     }
++    if (LOCAL_ID == 0)
++        partialSums[GROUP_ID] = tempBuffer[0];
++}
++
++/**
++ * Second pass: a single work group adds up the partial sums in a fixed order.
++ */
++KERNEL void sumKineticEnergy(GLOBAL const mixed* RESTRICT partialSums, int numPartialSums, GLOBAL mixed* RESTRICT result) {
++    LOCAL mixed tempBuffer[KE_WORK_GROUP_SIZE];
++    mixed sum = 0;
++    for (int index = LOCAL_ID; index < numPartialSums; index += LOCAL_SIZE)
++        sum += partialSums[index];
++    tempBuffer[LOCAL_ID] = sum;
++    for (int i = 1; i < KE_WORK_GROUP_SIZE; i *= 2) {
++        SYNC_THREADS;
++        if (LOCAL_ID%(i*2) == 0 && LOCAL_ID+i < KE_WORK_GROUP_SIZE)
++            tempBuffer[LOCAL_ID] += tempBuffer[LOCAL_ID+i];
++    }
+     if (LOCAL_ID == 0)
+         *result = 0.5f*tempBuffer[0];
+ }
+-- 
+2.39.5
+

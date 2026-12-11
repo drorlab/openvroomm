@@ -1,0 +1,130 @@
+From 36413459dad6613a20b532786d390089d4f8ec74 Mon Sep 17 00:00:00 2001
+From: "Daniel D. Richman" <ddrichma@stanford.edu>
+Date: Thu, 19 Nov 2026 23:08:43 +0000
+Subject: [PATCH 1/5] CUDA: configurable neighbor-list padding; compile runtime
+ kernels to cubin
+
+- OPENMM_CUDA_NEIGHBOR_PADDING sets the neighbor-list padding as a fraction of the
+  cutoff (default 0.08, unchanged).
+- NVRTC now emits a cubin for the device architecture when it supports it, so a
+  newer toolkit works on an older driver without PTX JIT (CUDA minor-version
+  compatibility). OPENMM_CUDA_COMPILE_PTX=1 restores the PTX path.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ platforms/cuda/src/CudaContext.cpp            | 40 +++++++++++++++----
+ platforms/cuda/src/CudaNonbondedUtilities.cpp | 14 ++++++-
+ 2 files changed, 45 insertions(+), 9 deletions(-)
+
+diff --git a/platforms/cuda/src/CudaContext.cpp b/platforms/cuda/src/CudaContext.cpp
+index 5febd1368..388648121 100644
+--- a/platforms/cuda/src/CudaContext.cpp
++++ b/platforms/cuda/src/CudaContext.cpp
+@@ -541,6 +541,16 @@ CUmodule CudaContext::createModule(const string source, const map<string, string
+ #endif
+     string compileArchitecture = intToString(min(gpuArchitecture, maxCompilerArchitecture));
+ 
++    // Compile straight to a cubin for this GPU when NVRTC supports its architecture.
++    // Loading PTX makes the driver JIT it, which fails when NVRTC is newer than the
++    // driver (e.g. a CUDA 12.8 toolkit on a 550 driver); a cubin needs no JIT and runs
++    // under CUDA minor-version compatibility.  OPENMM_CUDA_COMPILE_PTX=1 restores PTX.
++    bool useCubin = false;
++#if CUDA_VERSION >= 11010
++    const char* ptxOverride = getenv("OPENMM_CUDA_COMPILE_PTX");
++    useCubin = (gpuArchitecture <= maxCompilerArchitecture && (ptxOverride == NULL || ptxOverride[0] == '0'));
++#endif
++
+     // See whether we already have PTX for this kernel cached.
+ 
+     CSHA1 sha1;
+@@ -553,7 +563,7 @@ CUmodule CudaContext::createModule(const string source, const map<string, string
+     cacheFile.flags(ios::hex);
+     for (int i = 0; i < 20; i++)
+         cacheFile << setw(2) << setfill('0') << (int) hash[i];
+-    cacheFile << '_' << compileArchitecture << '_' << bits;
++    cacheFile << '_' << compileArchitecture << '_' << bits << (useCubin ? "_cubin" : "");
+     CUmodule module;
+     if (cuModuleLoad(&module, cacheFile.str().c_str()) == CUDA_SUCCESS)
+         return module;
+@@ -567,7 +577,7 @@ CUmodule CudaContext::createModule(const string source, const map<string, string
+ 
+     // Split the command line flags into an array of options.
+     
+-    string flags = "-arch=compute_"+compileArchitecture+" "+options;
++    string flags = (useCubin ? "-arch=sm_" : "-arch=compute_")+compileArchitecture+" "+options;
+     stringstream flagsStream(flags);
+     string flag;
+     vector<string> splitFlags;
+@@ -592,17 +602,31 @@ CUmodule CudaContext::createModule(const string source, const map<string, string
+             throw OpenMMException("Error compiling program: "+string(&log[0]));
+         }
+         size_t ptxSize;
+-        nvrtcGetPTXSize(program, &ptxSize);
+-        vector<char> ptx(ptxSize);
+-        nvrtcGetPTX(program, &ptx[0]);
++        vector<char> ptx;
++#if CUDA_VERSION >= 11010
++        if (useCubin) {
++            CHECK_NVRTC_RESULT(nvrtcGetCUBINSize(program, &ptxSize), "Error getting CUBIN size");
++            ptx.resize(ptxSize);
++            CHECK_NVRTC_RESULT(nvrtcGetCUBIN(program, &ptx[0]), "Error getting CUBIN");
++        }
++        else
++#endif
++        {
++            nvrtcGetPTXSize(program, &ptxSize);
++            ptx.resize(ptxSize);
++            nvrtcGetPTX(program, &ptx[0]);
++        }
+         nvrtcDestroyProgram(&program);
+ 
+-        // If possible, write the PTX out to a temporary file so we can cache it for later use.
++        // If possible, write the PTX (or cubin) out to a temporary file so we can cache it for later use.
+ 
+         bool wroteCache = false;
+         try {
+-            ofstream out(outputFile.c_str());
+-            out << string(&ptx[0]);
++            ofstream out(outputFile.c_str(), ios::out | ios::binary);
++            if (useCubin)
++                out.write(&ptx[0], ptxSize);
++            else
++                out << string(&ptx[0]);
+             out.close();
+             if (!out.fail())
+                 wroteCache = true;
+diff --git a/platforms/cuda/src/CudaNonbondedUtilities.cpp b/platforms/cuda/src/CudaNonbondedUtilities.cpp
+index adb187b7b..54865fb67 100644
+--- a/platforms/cuda/src/CudaNonbondedUtilities.cpp
++++ b/platforms/cuda/src/CudaNonbondedUtilities.cpp
+@@ -24,6 +24,7 @@
+ 
+ #include "openmm/OpenMMException.h"
+ #include "CudaNonbondedUtilities.h"
++#include <cstdlib>
+ #include "CudaArray.h"
+ #include "CudaContext.h"
+ #include "CudaKernelSources.h"
+@@ -378,7 +379,18 @@ double CudaNonbondedUtilities::getMaxCutoffDistance() {
+ }
+ 
+ double CudaNonbondedUtilities::padCutoff(double cutoff) {
+-    double padding = (usePadding ? 0.08*cutoff : 0.0);
++    // Neighbor-list padding as a fraction of the cutoff.  The list is rebuilt whenever an
++    // atom moves more than half the padding, so a larger value means fewer rebuilds but
++    // more atom pairs examined per step.  OPENMM_CUDA_NEIGHBOR_PADDING overrides the default.
++    double fraction = 0.08;
++    const char* value = getenv("OPENMM_CUDA_NEIGHBOR_PADDING");
++    if (value != NULL) {
++        char* end;
++        fraction = strtod(value, &end);
++        if (end == value || *end != '\0' || !(fraction >= 0.0 && fraction <= 1.0))
++            throw OpenMMException("OPENMM_CUDA_NEIGHBOR_PADDING must be a number between 0 and 1");
++    }
++    double padding = (usePadding ? fraction*cutoff : 0.0);
+     return cutoff+padding;
+ }
+ 
+-- 
+2.39.5
+
