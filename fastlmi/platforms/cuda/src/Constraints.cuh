@@ -269,9 +269,9 @@ static __device__ __forceinline__ Real kickFactor(Real stepSize) { return stepSi
 // plus half a step at the new one; its w is 0.
 template<class Real>
 static __device__ __forceinline__ typename CV<Real>::v4
-ouDrift(typename CV<Real>::v4 &vel, Real decay, Real noise, Real halfStep, unsigned atom, unsigned step, unsigned seed) {
+ouDrift(typename CV<Real>::v4 &vel, Real decay, Real noise, Real halfStep, unsigned atom, unsigned step, unsigned stepHi, unsigned seed) {
     float xi[3];
-    nvGaussian3(atom, step, seed, xi);
+    nvGaussian3(atom, step, stepHi, seed, xi);
     const Real sigma = noise * nvsqrt(vel.w);
     const typename CV<Real>::v4 old = vel;
     vel.x = stageFma(decay, old.x, sigma * xi[0]);
@@ -306,8 +306,13 @@ template<class Real>
 __global__ void langevinKick(int numAtoms, int paddedNumAtoms, typename CV<Real>::s4* __restrict__ velm,
                              const long long* __restrict__ force, const typename CV<Real>::s2* __restrict__ dt,
                              unsigned* __restrict__ stepCount) {
-    if (blockIdx.x == 0 && threadIdx.x == 0)
-        stepCount[0] = stepCount[0] + 1u;
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        // stepCount holds the 64-bit counter as {low, high}; carry on rollover.
+        const unsigned lo = stepCount[0] + 1u;
+        stepCount[0] = lo;
+        if (lo == 0u)
+            stepCount[1] = stepCount[1] + 1u;
+    }
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= numAtoms)
         return;
@@ -342,8 +347,8 @@ __global__ void langevinDrift(int numAtoms, const int* __restrict__ atomList, ty
     if (v.w != 0.0f) {
         const Real decay = Real(__ldg(langevinCoefficients)), noise = Real(__ldg(langevinCoefficients + 1));
         const Real halfStep = 0.5f * Real(__ldg(&dt[0].y));
-        const unsigned step = __ldg(stepCount);
-        const typename CV<Real>::v4 d = ouDrift<Real>(v, decay, noise, halfStep, (unsigned) i, step, seed);
+        const unsigned step = __ldg(stepCount), stepHi = __ldg(stepCount + 1);
+        const typename CV<Real>::v4 d = ouDrift<Real>(v, decay, noise, halfStep, (unsigned) i, step, stepHi, seed);
         velm[i] = storeC4(v);
         posDelta[i] = storeD4(d);
         plannedDisplacement[i] = storeD4(d);
@@ -415,7 +420,8 @@ __global__ void comPartialMomentum(int numAtoms,
 }
 
 // Sums the gridDim.x partial momenta and subtracts inverseTotalMass times the sum from
-// every atom's velocity, massless atoms included. w is not written.
+// every atom's velocity except massless ones (inverse mass 0: virtual sites, fixed
+// particles), which carry no momentum and are left as they are. w is not written.
 template<class S>
 __global__ void comSubtract(int numAtoms, typename CV<S>::s4* __restrict__ velm,
         const float4* __restrict__ blockMomentum, float inverseTotalMass) {
@@ -437,6 +443,8 @@ __global__ void comSubtract(int numAtoms, typename CV<S>::s4* __restrict__ velm,
 #pragma unroll 1
         for (int i = blockIdx.x * COM_BLOCK + threadIdx.x; i < numAtoms; i += stride) {
             float4 v = velm[i];
+            if (v.w == 0.0f)
+                continue;
             v.x = __fmaf_rn(nx, inverseTotalMass, v.x);
             v.y = __fmaf_rn(ny, inverseTotalMass, v.y);
             v.z = __fmaf_rn(nz, inverseTotalMass, v.z);
@@ -450,6 +458,8 @@ __global__ void comSubtract(int numAtoms, typename CV<S>::s4* __restrict__ velm,
 #pragma unroll 1
         for (int i = blockIdx.x * COM_BLOCK + threadIdx.x; i < numAtoms; i += stride) {
             double4 v = velm[i];
+            if (v.w == 0.0)
+                continue;
             velm[i].x = v.x - dx;
             velm[i].y = v.y - dy;
             velm[i].z = v.z - dz;

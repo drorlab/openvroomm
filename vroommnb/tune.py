@@ -90,17 +90,30 @@ def main():
     FILES["state"] = a.state or pick(a.system_dir, ["equilibrated_state.xml", "state.xml"])
     print(f"system {FILES['system']}, state {FILES['state']}", flush=True)
     rows = []
+    refused = []   # (label, message) of candidates the kernel rejected
 
     def run(label, cfg):
-        v = ns_day(None, cfg, a.steps, a.repeats)
+        try:
+            v = ns_day(None, cfg, a.steps, a.repeats)
+        except mm.OpenMMException as e:
+            msg = str(e)
+            if not any(w in msg.lower() for w in ("grid", "column")):
+                raise   # not a configuration refusal
+            refused.append((label, msg.splitlines()[0] if msg else ""))
+            print(f"{label:28s} REFUSED: {refused[-1][1]}", flush=True)
+            if cfg == DEFAULTS:
+                raise SystemExit(f"the default configuration failed ({refused[-1][1]}); nothing to tune")
+            return None
         rows.append({"label": label, **cfg, "ns_day": v})
         print(f"{label:28s} {v:8.1f} ns/day", flush=True)
         return v
 
-    base = run("default", dict(DEFAULTS))
+    base = run("default", dict(DEFAULTS))   # a refusal here exits
     for w in SWEEP["column_width"]:
         run(f"column_width={w}", {**DEFAULTS, "column_width": w})
-    rc = [f for f in load()[0].getForces() if isinstance(f, mm.NonbondedForce)][0].getCutoffDistance().value_in_unit(unit.nanometer)
+    template = load()[0]   # keep the System alive while its force is read (getForces() returns borrowed references)
+    rc = [f for f in template.getForces() if isinstance(f, mm.NonbondedForce)][0].getCutoffDistance().value_in_unit(unit.nanometer)
+    del template
     for o, x in SWEEP["pme"]:
         run(f"pme order={o} spacing={rc / x:.3f}", {**DEFAULTS, "order": o, "spacing": rc / x})
     for s in SWEEP["slab"]:
@@ -118,11 +131,27 @@ def main():
     cand = [r for r in rows if r["label"].startswith("pme") and r["ns_day"] > 1.01 * base]
     if cand:
         w = max(cand, key=lambda r: r["ns_day"]); best["order"], best["spacing"] = w["order"], w["spacing"]
-    final = run("combined best", best) if best != DEFAULTS else base
-    print("\nrecommended:", json.dumps(best), f"-> {final:.1f} ns/day ({final / base:.3f}x default)")
+    if best != DEFAULTS:
+        run("combined best", best)
+    # recommend the fastest measured configuration (the combination of per-knob winners can lose to one of them, or to the
+    # default): re-measure the top two against the default, interleaved, and keep the default unless a candidate beats it by
+    # more than 2% both times
+    ranked = sorted(rows, key=lambda r: -r["ns_day"])
+    cfgs = [dict(DEFAULTS)] + [{k: r[k] for k in DEFAULTS} for r in ranked[:2] if {k: r[k] for k in DEFAULTS} != DEFAULTS]
+    again = [[ns_day(None, c, a.steps, a.repeats) for c in cfgs] for _ in range(2)]
+    best, final, base = dict(DEFAULTS), min(x[0] for x in again), min(x[0] for x in again)
+    for i, c in enumerate(cfgs[1:], 1):
+        if all(x[i] > 1.02 * x[0] for x in again) and min(x[i] for x in again) > final:
+            best, final = c, min(x[i] for x in again)
+    print("\nrecommended:", json.dumps(best), f"-> {final:.1f} ns/day ({final / base:.3f}x default; "
+          "repeated, interleaved with the default)")
     print(apply_text(best))
+    if refused:
+        print(f"\n{len(refused)} candidate(s) refused by the kernel and skipped:")
+        for lab, m in refused:
+            print(f"  {lab}: {m}")
     if a.out:
-        json.dump({"system": FILES["system"], "rows": rows, "best": best, "gain": final / base}, open(a.out, "w"), indent=1)
+        json.dump({"system": FILES["system"], "rows": rows, "refused": refused, "best": best, "gain": final / base}, open(a.out, "w"), indent=1)
 
 
 def apply_text(best):

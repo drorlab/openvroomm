@@ -17,6 +17,14 @@ import openmm as mm
 from openmm import unit
 
 import vroommnb
+from vroommnb.lj import UnsupportedSystem
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))   # tests/ (tolerances.py)
+import tolerances
+TOL = tolerances.load("converters")
+
+UNEXPECTED = []   # (case, converter, message) of errors that are not UnsupportedSystem refusals
+# cases where a refusal is the intended outcome; elsewhere even UnsupportedSystem is a failure
+REFUSAL_OK = {"not_lj"}
 
 
 def load(d):
@@ -41,6 +49,16 @@ def err(E, F, Et, Ft):
     d = np.linalg.norm(F - Ft, axis=1)
     return {"relE": float((E - Et) / abs(Et)), "Frms": float(np.sqrt((d ** 2).mean() / (np.linalg.norm(Ft, axis=1) ** 2).mean())),
             "Fmax": float(d.max())}
+
+
+def verify(name, label, e):
+    """Errors vs the PME-1e-6 reference must be finite and within the thresholds (NaN fails)."""
+    for k, tol in (("relE", TOL["converted"]["relE"]), ("Frms", TOL["converted"]["Frms"]), ("Fmax", TOL["converted"]["Fmax"])):
+        v = e[k]
+        if not math.isfinite(v):
+            UNEXPECTED.append((name, label, f"{k} is not finite ({v})"))
+        elif not abs(v) <= tol:
+            UNEXPECTED.append((name, label, f"|{k}| = {abs(v):.3e} exceeds {tol:.3e}"))
 
 
 def lb_custom(system, geometric=False):
@@ -83,9 +101,15 @@ def case(name, sysdir, modify):
                 vroommnb.convert_charmm_prolate(s, box=box)
             E, F = ef(s, st)
             out[label] = err(E, F, Et, Ft)
+            verify(name, label, out[label])
             out[label + "_forces"] = sorted({f.getName() for f in s.getForces()})
-        except Exception as e:
+        except UnsupportedSystem as e:
             out[label] = f"refused: {e}"
+            if name not in REFUSAL_OK:
+                UNEXPECTED.append((name, label, f"unexpected refusal: {e}"))
+        except Exception as e:
+            out[label] = f"ERROR {type(e).__name__}: {e}"
+            UNEXPECTED.append((name, label, f"{type(e).__name__}: {e}"))
     print(json.dumps(out, indent=None), flush=True)
     return out
 
@@ -107,7 +131,11 @@ def main():
         cn.setEnergyFunction("4*eps*((sig/r)^12-(sig/r)^6) + 0.01*eps*exp(-r); sig=0.5*(sig1+sig2); eps=sqrt(eps1*eps2)")
     res.append(case("not_lj", amber, not_lj))
     json.dump(res, open("test_converters.json", "w"), indent=1)
+    for c, l, m in UNEXPECTED:
+        print(f"FAIL  {c} [{l}]: {m}", flush=True)
+    print("FAILED: %d unexpected error(s)" % len(UNEXPECTED) if UNEXPECTED else "no unexpected errors (refusals only where expected)")
+    return 1 if UNEXPECTED else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

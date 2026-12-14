@@ -24,11 +24,23 @@ mkdir -p "$WORK/src" "$WORK/bin" "$OUT"
 cd "$WORK"
 
 # OpenMM 8.6.1 + patches (git am needs a committer identity; a throwaway one is set for this checkout only)
-if [ ! -d src/openmm/.git ]; then
-  git clone --depth 1 --branch "$OPENMM_TAG" https://github.com/openmm/openmm.git src/openmm
-  git -C src/openmm -c user.name=openvroomm -c user.email=openvroomm@localhost am "$REPO"/patches/*.patch
-else
+# The marker (written only after every patch applied) records the base tag and its commit and a digest of patches/*.patch;
+# a checkout whose marker differs, is missing, or is mid-am is deleted and cloned again.
+PATCH_DIGEST=$(cat "$REPO"/patches/*.patch | sha256sum | cut -d' ' -f1)
+MARKER=src/openmm.build-marker
+reuse=0
+if [ -d src/openmm/.git ] && [ -f "$MARKER" ] && [ ! -d src/openmm/.git/rebase-apply ]; then
+  base=$(git -C src/openmm rev-parse "$OPENMM_TAG^{commit}" 2>/dev/null || echo none)
+  [ "$(cat "$MARKER")" = "tag=$OPENMM_TAG base=$base patches=$PATCH_DIGEST" ] && reuse=1
+fi
+if [ $reuse = 1 ]; then
   echo "using the existing src/openmm ($(git -C src/openmm log -1 --format='%h %s'))"
+else
+  rm -rf src/openmm "$MARKER"
+  git clone --depth 1 --branch "$OPENMM_TAG" https://github.com/openmm/openmm.git src/openmm
+  base=$(git -C src/openmm rev-parse "$OPENMM_TAG^{commit}")
+  git -C src/openmm -c user.name=openvroomm -c user.email=openvroomm@localhost am "$REPO"/patches/*.patch
+  echo "tag=$OPENMM_TAG base=$base patches=$PATCH_DIGEST" > "$MARKER"
 fi
 
 # the plugins and the recipe
@@ -49,7 +61,14 @@ if [ -z "$RB" ]; then
 fi
 "$RB" --version
 
-"$RB" build --recipe recipe.yaml -m variants.yaml -c conda-forge --output-dir "$OUT"
+# build into a fresh directory so that packages left in $OUT by earlier builds (other Python versions, older sources) are
+# not served by this channel; only this build's packages replace $OUT/linux-64
+STAGE=$(mktemp -d "$OUT.stage.XXXXXX")
+trap 'rm -rf "$STAGE"' EXIT
+"$RB" build --recipe recipe.yaml -m variants.yaml -c conda-forge --output-dir "$STAGE"
+rm -rf "$OUT/linux-64" "$OUT/noarch"
+for sub in linux-64 noarch; do [ -d "$STAGE/$sub" ] && mv "$STAGE/$sub" "$OUT/$sub"; done
+[ -d "$OUT/linux-64" ] || { echo "no linux-64 packages were built" >&2; exit 1; }
 
 # an empty noarch subdir, so the channel works as -c file://... (install.sh also adds it)
 mkdir -p "$OUT/noarch"

@@ -7,8 +7,8 @@ import os
 import openmm
 
 from . import ljfit
-from .limits import MAX_ALCH
-from .lj import _TABLE_EXPR
+from .limits import MAX_ALCH, MAX_TYPES
+from .lj import _TABLE_EXPR, _table_ok
 
 
 _NUM = r"[0-9.]+(?:[eE][-+]?[0-9]+)?"
@@ -21,9 +21,29 @@ _SOFT_LB = (r"^(\w+)\*4\*epsilon\*x\*\(x-1\);x=1/\((" + _NUM + r"|\w+)\*\(1-\1\)
             r"sigma=0\.5\*\(sigma1\+sigma2\);epsilon=sqrt\(epsilon1\*epsilon2\);?$")
 
 
-def _group_force_ok(f, cutoff):
+def _switch_of(f, cutoff):
+    """The force's switching distance in nm (the cutoff if it has no switch), or None if it is not in (0, cutoff]:
+    VroommNonbondedForce refuses such a switch, so the force stays in OpenMM."""
     from openmm import unit
-    return (f.getNumInteractionGroups() == 1 and f.getNonbondedMethod() == openmm.CustomNonbondedForce.CutoffPeriodic
+    sw = f.getSwitchingDistance().value_in_unit(unit.nanometer) if f.getUseSwitchingFunction() else cutoff
+    return sw if 0 < sw <= cutoff + 1e-12 else None
+
+
+def _binary_flags(f):
+    """True if every particle's unique_old and unique_new are exactly 0 or 1 (the native class model merges anything else
+    as a boolean, which the force's own expression does not: delta() and max() see the values)."""
+    names = [f.getPerParticleParameterName(k) for k in range(f.getNumPerParticleParameters())]
+    ko, kn = names.index("unique_old"), names.index("unique_new")
+    for i in range(f.getNumParticles()):
+        p = f.getParticleParameters(i)
+        if p[ko] not in (0, 1) or p[kn] not in (0, 1):
+            return False
+    return True
+
+
+def _group_force_ok(f, cutoff, group):
+    from openmm import unit
+    return (f.getForceGroup() == group and f.getNumInteractionGroups() == 1 and f.getNonbondedMethod() == openmm.CustomNonbondedForce.CutoffPeriodic
             and abs(f.getCutoffDistance().value_in_unit(unit.nanometer) - cutoff) < 1e-9 and not f.getUseLongRangeCorrection()
             and f.getNumEnergyParameterDerivatives() == 0 and f.getNumFunctions() == f.getNumTabulatedFunctions())
 
@@ -49,7 +69,7 @@ def _softcore_params(f):
                 return None
             nt, nt2, A = tabs["acoef"].getFunctionParameters()
             _, _, B = tabs["bcoef"].getFunctionParameters()
-            if nt != nt2:
+            if nt != nt2 or nt > MAX_TYPES:   # before any nt^2 table is built
                 return None
             types = [int(f.getParticleParameters(i)[0]) for i in range(n)]
             sig6, eps = [], []
@@ -66,7 +86,11 @@ def _softcore_params(f):
         for i in range(n):
             p = f.getParticleParameters(i)
             types.append(classes.setdefault((p[isg], p[iep]), len(classes)))
+            if len(classes) > MAX_TYPES:   # stop before an nt^2 table is built
+                return None
         keys = list(classes); nt = len(keys)
+        if nt > MAX_TYPES:
+            return None
         sig6, eps = [0.0] * nt * nt, [0.0] * nt * nt
         for x, (sa, ea) in enumerate(keys):
             for y, (sb, eb) in enumerate(keys):
@@ -301,6 +325,9 @@ def absorb_hybrid(system, force, cutoff, i, f):
             or f.getNumEnergyParameterDerivatives() or f.getNumFunctions() or getattr(f, "getNumComputedValues", lambda: 0)()
             or f.getForceGroup() != force.getForceGroup()):
         return []
+    sw = _switch_of(f, cutoff)
+    if sw is None or not _binary_flags(f):   # a zero switch or non-0/1 flags: left in OpenMM
+        return []
     grp = _hybrid_groups(f)
     if grp is None:
         return []
@@ -326,7 +353,6 @@ def absorb_hybrid(system, force, cutoff, i, f):
     for name, value in gdef.items():
         if name not in known:
             force.addGlobalParameter(name, value)
-    sw = f.getSwitchingDistance().value_in_unit(unit.nanometer) if f.getUseSwitchingFunction() else cutoff
     force.setHybridSoftcore(form, *_HYB_LAMBDAS, "softcore_alpha", gdef["softcore_alpha"], S, T, len(keys), types,
                             [k[0] for k in keys], [k[1] for k in keys], [k[2] for k in keys], [k[3] for k in keys],
                             [k[4] for k in keys], sw)
@@ -347,17 +373,23 @@ def absorb_alchemical(system, force, cutoff, main_ci):
             return absorb_hybrid(system, force, cutoff, i, f)
     soft = intra = None
     for i, f in enumerate(system.getForces()):
-        if i == main_ci or not isinstance(f, openmm.CustomNonbondedForce) or not _group_force_ok(f, cutoff):
+        if i == main_ci or not isinstance(f, openmm.CustomNonbondedForce) or not _group_force_ok(f, cutoff, force.getForceGroup()):
             continue
         S, T = (sorted(set(x)) for x in f.getInteractionGroupParameters(0))
         if S == T:
             if intra is None:
                 if f.getEnergyFunction().replace(" ", "") == _TABLE_EXPR:
+                    if not _table_ok(f):   # one parameter named type, square symmetric Discrete2D tables, exact integer types
+                        continue
                     tab = {f.getTabulatedFunctionName(k): f.getTabulatedFunction(k).getFunctionParameters()
                            for k in range(f.getNumTabulatedFunctions())}
+                    if tab["acoef"][0] > MAX_TYPES or _switch_of(f, cutoff) is None:
+                        continue
                     lj = ([int(f.getParticleParameters(p)[0]) for p in range(f.getNumParticles())], tab["acoef"][0],
                           list(tab["acoef"][2]), list(tab["bcoef"][2]))
                 else:
+                    if _switch_of(f, cutoff) is None:
+                        continue
                     try:
                         lj = ljfit.fit_custom_lj(f)
                     except ljfit.NotLJ:
@@ -367,7 +399,7 @@ def absorb_alchemical(system, force, cutoff, main_ci):
         if set(S) & set(T):
             continue
         p = _softcore_params(f)
-        if p is None:
+        if p is None or _switch_of(f, cutoff) is None:
             continue
         if len(S) > len(T):   # the alchemical group is the small one
             S, T = T, S
@@ -384,14 +416,14 @@ def absorb_alchemical(system, force, cutoff, main_ci):
             for k in range(f.getNumGlobalParameters()):
                 if f.getGlobalParameterName(k) not in known:
                     force.addGlobalParameter(f.getGlobalParameterName(k), f.getGlobalParameterDefaultValue(k))
-            sw = f.getSwitchingDistance().value_in_unit(unit.nanometer) if f.getUseSwitchingFunction() else cutoff
+            sw = _switch_of(f, cutoff)
             force.setSoftcore(lam, alpha_name, alpha, S, T, nt, types, sig6, eps, sw)
             for k in range(f.getNumExclusions()):
                 force.addSoftcoreExclusion(*f.getExclusionParticles(k))
             absorbed.append(i)
     if intra is not None and intra[2] == S:
         i, f, _, (types, nt, A, B) = intra
-        sw = f.getSwitchingDistance().value_in_unit(unit.nanometer) if f.getUseSwitchingFunction() else cutoff
+        sw = _switch_of(f, cutoff)
         force.setIntraLJ(S, nt, list(types), list(A), list(B), sw)
         for k in range(f.getNumExclusions()):
             force.addIntraExclusion(*f.getExclusionParticles(k))

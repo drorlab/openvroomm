@@ -76,8 +76,12 @@ cat > "$PREFIX/bin/vroomm-check" <<EOS
 # check_install.py on every visible GPU (or: vroomm-check --device N)
 export OPENMM_CACHE_DIR=\${OPENMM_CACHE_DIR:-\$HOME/.cache/openvroomm}
 if [ \$# -gt 0 ]; then exec "$PREFIX/bin/python" "$PREFIX/share/openvroomm/check_install.py" "\$@"; fi
+# CUDA device ordinals as this process sees them (CUDA_VISIBLE_DEVICES renumbers from 0)
+if [ -n "\${CUDA_VISIBLE_DEVICES+x}" ]; then n=\$(echo "\$CUDA_VISIBLE_DEVICES" | tr ',' '\\n' | grep -c .)
+else n=\$(nvidia-smi --query-gpu=index --format=csv,noheader 2>/dev/null | grep -c .); fi
+[ "\$n" -gt 0 ] || { echo "vroomm-check: no CUDA GPU found (nvidia-smi failed or none visible)" >&2; exit 1; }
 rc=0
-for dev in \$(nvidia-smi --query-gpu=index --format=csv,noheader); do
+for dev in \$(seq 0 \$((n - 1))); do
   echo "=== GPU \$dev"; "$PREFIX/bin/python" "$PREFIX/share/openvroomm/check_install.py" --device "\$dev" || rc=1
 done
 exit \$rc

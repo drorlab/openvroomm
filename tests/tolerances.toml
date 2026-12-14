@@ -1,0 +1,201 @@
+# Every pass/fail tolerance of the OpenVrooMM test suite lives here, and nowhere else.
+#
+# One table per test, named as in tests/run.py (tests without a numeric tolerance have no table: warnings,
+# accelerate, converters). One entry per distinct use; each entry has a `why`. Tests read them through
+# tests/tolerances.py (TOL["table"]["entry"]["field"]); a missing key raises. tests/check_tolerances.py checks that
+# every key here is used and every reference in the tests exists.
+#
+# Loosening a number here loosens the test. Anything that is not a pass/fail threshold (physical constants,
+# finite-difference steps, integrator step sizes, geometry, force-field numbers, PME settings used to build a
+# reference, divide-by-zero guards) stays in the test code.
+
+# -------------------------------------------------------------------------------------------------- vroommnb/edge_cases
+[edge_cases]
+enumeration = { force = 2e-5, energy = 2e-5, why = "neutral LJ fluids in tiny boxes, CUDA mixed vs Reference double on the same physics: relative force norm, energy relative to max(1, |E|)" }
+smallbox = { force = 2e-5, energy = 2e-6, why = "simulateAmber system at several translations, CUDA mixed vs Reference double" }
+coincident = { force = 5e-3, energy = 5e-3, why = "pure exclusion between coincident sites: erfc(0)/r limit differs by kernel, so a looser bound; finite and equal to stock" }
+replaced = { force = 1e-5, energy = 1e-6, why = "fixed-interval lists after setPositions / step-count rewind vs a fresh Context: same kernels, float summation order only" }
+replaced_kick = { force = 5e-5, why = "replaced_integrators: mass-weighted velocity kick of the first 2 steps after a replacement, two independent contexts; float-atomic noise accumulated over the steps reaches 1.3e-5 (observed 4e-6 to 1.3e-5 across runs), stale lists give 7e-4 to 4.5e-3" }
+witness = { outlier_force = 1e-4, why = "charged PME baselines: stock CUDA (double) against stock Reference at 1e-6; above this relF the Reference result is the outlier (OpenMM Reference neighbor list misses pairs in some tilted boxes, e.g. e2e far_exc seed 1078591222, relF 4e-3) and stock CUDA is the baseline. Same value as [e2e_forces] witness" }
+accuracy_floor = { force = 5e-4, energy = 0.05, stock_factor = 2, why = "ported OpenMM tests vs PME converged to 1e-6: ours must be within stock_factor x stock's own error, with a floor (relative RMS force, |dE| in kJ/mol) at the prolate splitting's own accuracy, for tiny systems where stock is more accurate" }
+reordering = { position = 1e-5, why = "testReordering: positions read back as set (max abs difference, nm), float storage" }
+periodic_exceptions = { force = 1e-5, energy = 1e-5, why = "testPeriodicExceptions: exception beyond half the box, CUDA/Reference vs stock Reference" }
+two_forces = { force = 5e-4, energy = 1e-4, why = "testTwoForces: converted pair of NonbondedForces vs tightly converged stock PME" }
+custom_lj = { force = 1e-4, energy = 1e-4, why = "fitted custom LJ terms vs the original CustomNonbondedForce (fit error)" }
+custom_lj_group = { energy_rel = 1e-6, why = "energy of the force group kept in OpenMM (group 3), relative to max(1, |E|): converted vs original System on Reference" }
+nonfinite_fit = { force = 1e-6, energy = 1e-6, why = "a custom term whose fit samples are not finite stays in OpenMM: same energy and force on Reference" }
+bond_group = { energy_abs = 1e-9, energy_rel = 1e-9, why = "1-4 bond force in group 3 keeps its group: Reference energy of the group, |dE| < abs + rel |E|" }
+erfc_exclusion = { force = 1e-3, energy = 1e-3, why = "erfc split (prolate=False), excluded charged pair just beyond the cutoff: CUDA/Reference vs stock" }
+tile_overflow = { force = 2e-5, energy = 2e-5, why = "tile lists sized far too small grow and stay exact: CUDA mixed vs Reference" }
+unstepped = { force = 2e-5, why = "ATM-style repeated evaluations without steps: worst relative force error vs Reference over 30 evaluations" }
+
+[tile_spill]
+spill = { force = 2e-5, energy = 2e-5, why = "device-triggered rebuilds whose warp lists overflow: every evaluation vs a fresh ample-capacity Context and vs Reference (CUDA mixed vs Reference, as tile_overflow)" }
+
+# ----------------------------------------------------------------------------------------------- vroommnb/reference
+[reference]
+brute_force = { energy = 1e-10, force = 1e-10, why = "tiny systems vs a double-precision numpy brute force of the same algorithm (all pairs and images)" }
+exact_ksum = { energy = 1e-8, force = 1e-6, why = "tiny systems, order 6 vs the exact k-sum: only the mesh/spline difference remains" }
+numpy_mesh_vs_prolate = { energy = 1e-6, force = 1e-6, why = "the numpy mesh reference vs prolate.spme: tabulated vs exact influence function" }
+finite_difference = { value = 1e-6, why = "max |dE/dx + F| / max|F| with a central difference of the double-precision energy" }
+prolate_total = { energy = 1e-6, force = 1e-5, why = "converted TIP3P boxes and SYSTEM_DIR vs prolate.total at the force's own grid (relative energy, relative RMS force)" }
+numpy_reference = { energy = 1e-6, force = 1e-5, why = "electrostatics vs the numpy SPME reference at the same grid and order" }
+exact_ksum_mesh = { energy = 1e-4, force = 1e-3, why = "electrostatics vs the exact k-sum: the mesh error of the splitting itself" }
+stock_pme = { energy = 1e-4, force = 1e-3, why = "whole System vs stock OpenMM PME converged to 1e-6 on CPU: a sanity bound, the splittings differ" }
+cpu_reference = { energy = 1e-9, why = "CPU and Reference platforms agree on the energy (relative): same double-precision kernel" }
+update_parameters = { energy = 1e-9, min_change = 1e-3, why = "updateParametersInContext equals a fresh Context (relative energy); the update must change the energy by more than min_change kJ/mol" }
+charge_offsets = { energy = 1e-9, min_change = 1e-3, why = "global-parameter charge offsets equal baked-in charges (relative energy); lambda must change the energy by more than min_change kJ/mol" }
+force_groups = { energy = 1e-9, why = "group 3 and group 0 energies add up to the total, and group 3 equals the force alone (relative energy)" }
+cap_gradient = { reference = 1e-6, cuda = 5e-3, why = "relative |F + dE/dr| (floor |F| 1 kJ/mol/nm) of a pair through the per-pair LJ cap: double precision with h = 1e-6 nm (measured 8e-10); CUDA mixed with h = 1e-4 nm and the pair at the origin (float positions resolve ~1.5e-8 nm there), limited by the float energy of a ~1e3 kJ/mol term (measured 9e-5). The old flat clamp gave 1." }
+clash_minimization = { min_distance = 0.2, why = "minimization through a severe O-O clash must push the oxygens apart to more than this distance (nm)" }
+cpu_vs_cuda = { energy = 1e-5, force = 1e-4, why = "CPU (double) vs CUDA (mixed) energies and relative RMS forces of the same accelerated System" }
+
+# ------------------------------------------------------------------------------------------------------ vroommnb/api
+[api]
+determinism_factor = { value = 10, why = "checkpoint, two-context and Simulation runs must reproduce within this multiple of the max position difference between two identical fresh runs (0 if bit-identical)" }
+state_xml = { energy = 1e-6, why = "State XML round trip: energy relative to |E|" }
+set_positions = { energy = 1e-6, force = 1e-5, why = "setPositions mid-run vs a fresh Context; float summation order, about 1e-6" }
+periodic_images = { energy = 2e-6, why = "molecule or whole system shifted by a box vector: energy relative to |E0|" }
+velocities = { read_back = 1e-6, temperature = 15, why = "setVelocities reads back (max abs difference relative to max(1, max|v|)); setVelocitiesToTemperature(310) within this many K for a small number of degrees of freedom" }
+force_groups = { energy = 1e-6, force = 1e-5, why = "per-group energies and forces add up to the total" }
+update_parameters = { energy = 1e-6, force = 1e-5, change_rel = 0.02, change_abs = 0.5, why = "after updateParametersInContext: same as a rebuilt Context; the energy change must match stock's within change_rel x |dE| + change_abs kJ/mol" }
+box_vectors = { energy = 1e-6, force = 1e-5, why = "setPeriodicBoxVectors mid-run vs a fresh Context" }
+reinitialize = { energy = 1e-6, why = "reinitialize(preserveState=True) keeps the energy (relative)" }
+verlet_drift = { factor = 3, absolute = 20, why = "NVE Verlet energy drift over 400 fs: |accel| <= factor x |stock| + absolute kJ/mol (both are noisy)" }
+minimization = { relative = 0.2, absolute = 50, why = "energy drop of the minimizer matches stock's within relative x |drop| + absolute kJ/mol (different arithmetic, 300 iterations)" }
+serialization = { energy = 1e-6, force = 1e-5, why = "deserialized System and integrator reproduce energy and forces" }
+
+# --------------------------------------------------------------------------------------------- vroommnb/conversion_edges
+[conversion_edges]
+estimator_tables = { rtol = 1e-12, atol = 0, distance = 1e-12, why = "listbuffer's pair model tables equal the converted force's (relative, no absolute floor); cutoff and switching distance equal (nm)" }
+charge_offsets = { charge = 1e-12, why = "the estimator takes the largest |q| over the offset range: exact up to double rounding" }
+skip_rigid_water = { energy = 0.02, why = "energy with and without skip_rigid_water (kJ/mol): the mesh interpolation error of the pair's reciprocal part is ~1e-3 kJ/mol, a wrong switch or cap constant would be hundreds" }
+dense_fit = { energy_rel = 1e-6, why = "custom LJ / 1-4 bond kept in OpenMM because the dense 12-6 validation refused it: energy of the converted System vs the original on Reference, relative to max(1, |E|)" }
+skip_rigid_water_fold14 = { energy = 0.02, why = "same bound, with a folded 1-4 bond force on a rigid exception" }
+fold14_energy = { relative = 1e-8, why = "a 1-4 fold that is refused leaves the energy equal to the unfolded System (relative to max(1, |E|))" }
+
+# ------------------------------------------------------------------------------------------------- vroommnb/converters
+[converters]
+converted = { relE = 3e-4, Frms = 1e-3, Fmax = 8.0, why = "erfc and prolate conversions vs stock PME at tolerance 1e-6 (CUDA mixed): relative energy error, relative RMS force error and max per-atom force error (kJ/mol/nm). Stock PME at its default tolerance is itself off by relE 8e-5, Frms 4.9e-4, Fmax 2.8 on the bundled CHARMM and AMBER systems, and the conversions measured at or below that; the bounds are about 2x that, a wrong LJ table, switch or exception would be orders of magnitude worse" }
+
+# --------------------------------------------------------------------------------------------- vroommnb/alchemical_edges
+[alchemical_edges]
+softcore_r0 = { energy = 1e-4, force = 2e-3, why = "N09 soft-core at r = 0, CUDA mixed vs Reference double (the Reference pair is 1e-4 nm apart); relative to max(1, |E|) and max(1, max|F|)" }
+charge_offsets = { energy = 1e-4, force = 2e-3, min_change = 1e-6, why = "N11 charge offsets and updateParametersInContext, CUDA vs Reference; the base-charge update must change the energy by more than min_change" }
+dense_table_peak = { bytes = 20e6, why = "B67 peak Python memory while refusing 4000 LJ types; a dense 4000^2 table would be ~250 MB" }
+group_lists = { force = 1e-3, why = "N03 group-3 forces after group-0-only steps vs a fresh Context: max |dF| relative to max |F|" }
+
+# ------------------------------------------------------------------------------------------------- vroommnb/force_switch
+[force_switch]
+scan = { reference = 1e-6, cuda = 1e-5, why = "two-particle scans, energy and force relative to the pair's term scale: Reference double, CUDA mixed" }
+recognition = { distance = 1e-12, why = "switching and cutoff distances extracted from the custom expression (nm)" }
+fluid = { energy_factor = 20, force_factor = 100, why = "LJ fluid: relative energy within energy_factor x and max force within force_factor x the scan tolerance of the platform (PME part is identical in both, the sum adds up many pairs)" }
+lrc = { absolute = 1e-9, relative = 1e-6, why = "long-range correction: |dE| <= absolute + relative x |E| between OpenMM's integration of the custom expression and ours" }
+
+# ------------------------------------------------------------------------------------------------- vroommnb/remd_lists
+[remd_lists]
+hot_trajectory = { position = 5e-4, why = "60 hot steps (1500 K) after setTemperature above the fixed lists' conditions vs strict lists, same noise seed: max |dx| (nm); float summation order only, amplified by the dynamics" }
+control_drift = { factor = 20, why = "the same fixed lists with unknown conditions (no switch) must drift from strict by at least factor x the switched run's deviation, or the test would not detect a missing switch" }
+
+# ------------------------------------------------------------------------------------------------- vroommnb/serialization
+[serialization]
+step_size = { value = 1e-15, why = "integrator step size survives the XML round trip (ps)" }
+cuda_round_trip = { energy = 1e-6, force = 1e-5, why = "deserialized System on CUDA: energy relative to |E|, relative RMS force" }
+
+# ---------------------------------------------------------------------------------------------- vroommnb/openmmtools
+[openmmtools]
+lambda_value = { value = 1e-15, why = "global parameter defaults and values read back exactly (a double stored as is)" }
+step_size = { value = 1e-12, why = "FastLMI integrator step size read back (fs)" }
+lambda_change = { force = 1e-5, energy = 0.2, why = "lambda changed mid-run vs a fresh Context at that lambda: worst relative RMS force, worst |dE| in kJ/mol" }
+
+# ---------------------------------------------------------------------------------------------- vroommnb/list_tolerance
+[list_tolerance]
+dynamics = { force = 2e-5, energy = 1.0, why = "fixed-interval lists vs the exact search along dynamics: relative RMS force, |dE| kJ/mol" }
+minimization = { force = 2e-5, energy = 1.0, why = "after minimization with fixed-interval lists: vs the exact search at the final positions" }
+get_state = { force = 2e-5, why = "getState between steps does not disturb the step-counted lists: relative RMS force" }
+
+# --------------------------------------------------------------------------------------------- vroommnb/hybrid_softcore
+[hybrid_softcore]
+pairs_python = { value = 1e-9, why = "hybrid pair energy and force vs the Python double-precision formula" }
+pairs_reference = { value = 1e-10, why = "hybrid pair on the Reference platform (double) vs OpenMM's CustomNonbondedForce on Reference" }
+pairs_cuda = { base = 2e-5, amplification = 13, position_rounding = 3e-7, why = "CUDA mixed vs Reference: fp32 base level, plus the float rounding of positions (nm) amplified by the r^-12 wall: base + amplification x position_rounding / r" }
+pairs_cuda_force_cap = { value = 1e8, why = "CUDA force check skipped beyond this max |F| of the reference: past OpenMM's fixed-point force buffer (2^31)" }
+full_dU = { floor = 0.05, factor = 1.5, why = "energy differences between states, native vs stock double: <= max(floor kJ/mol, factor x the error of the soft-core left in OpenMM)" }
+full_lambda_spread = { value = 0.02, why = "change of E_native - E_omm across lambda states (kJ/mol)" }
+full_forces = { factor = 1.2, absolute = 1e-6, why = "native relative RMS force error vs stock <= factor x the OpenMM soft-core path's + absolute" }
+full_reference_cuda = { energy = 1.0, force = 1e-4, why = "Reference vs CUDA kernel on the full System: |dE| kJ/mol, relative RMS force" }
+dyn = { force = 1e-4, temperature_low = 280, temperature_high = 316, why = "dynamics at fixed lambda: worst relative RMS force vs the OpenMM soft-core path; temperature window (K) after 50 ps for stability" }
+serial = { energy = 1e-7, why = "XML round trip of the accelerated System: energies equal up to the CUDA run-to-run summation noise (relative)" }
+offsets = { energy = 1e-7, force = 1e-6, why = "device vs host charge offsets: CUDA float-atomics run-to-run noise is ~2e-8 relative" }
+
+# ------------------------------------------------------------------------------------------------ fastlmi/robustness
+[fastlmi_robustness]
+no_translation = { drift = 1e-6, why = "triangle constraints with unequal outer masses: center-of-mass drift over 200 steps (nm)" }
+equilateral_translation = { mixed = 1e-6, single = 1e-5, why = "equilateral triangle, alternate apex: center-of-mass drift over 200 steps (nm), per precision" }
+massless_velocity = { value = 1e-6, why = "COM removal leaves the massless particle's velocity (nm/ps)" }
+massive_momentum = { value = 1e-4, why = "COM removal zeroes the massive momentum (single precision included)" }
+
+# -------------------------------------------------------------------------------------------- fastlmi/lmiddle (OpenMM's tests)
+[fastlmi_lmiddle]
+single_bond_vector = { value = 0.02, why = "OpenMM's testSingleBond: positions and velocities vs the damped-oscillator solution, relative to max(|v|, 1)" }
+energy_conservation = { value = 0.01, why = "OpenMM's testSingleBond: energy conserved with friction 0 (relative to max(|E0|, 1))" }
+temperature_sigmas = { value = 6, why = "OpenMM's testTemperature: mean kinetic energy within this many standard errors, value / sqrt(steps)" }
+constraint_distance = { value = 1e-4, why = "OpenMM's testConstraints: constrained distances hold (relative)" }
+reproducible = { value = 1e-6, why = "OpenMM's testRandomSeed: same seed reproduces the positions" }
+initial_temperature = { value = 0.01, why = "OpenMM's testInitialTemperature: 50000 particles, kinetic temperature within 1% of the target" }
+
+# ------------------------------------------------------------------------------------------ fastlmi/kinetic temperature
+[fastlmi_kinetic_temperature]
+max_offset = { value = 0.25, why = "ideal gas, 100000 particles, 8000 samples: |mean kinetic T - target| in K; the statistical error is ~0.05 K (measured offsets +0.0 to +0.1 K), so 0.25 K resolves the 0.5 K bias that was suspected" }
+
+# --------------------------------------------------------------------------------------------------------------- nve_drift
+[nve_drift]
+drift = { value = 5e-4, sigmas = 4, why = "kT/dof/ns beyond stock's drift (and sigmas x the fit standard errors)" }
+budget = { value = 0.005, why = "kJ/mol/ps per atom: accelerate's default list_tolerance, the design budget of the fixed-interval lists (GROMACS's criterion)" }
+
+# ----------------------------------------------------------------------------------------------------------- diffusion
+[diffusion]
+sigma = { value = 3.0, why = "stock vs OpenVrooMM mean D must agree within this many standard errors of the difference (spread over copies); a correct build fails about 1% of runs at 3" }
+
+# ---------------------------------------------------------------------------------------------------------- e2e_forces
+[e2e_forces]
+exact = { force = 3e-5, energy = 2e-5, why = "relative RMS force and relative energy, CUDA (mixed) vs an exact-physics reference (stock NonbondedForce on Reference for neutral systems, the converted System on Reference)" }
+charge_scale = { value = 3e-6, why = "x 3 k Sum q^2 / rc added to the energy bound: float roundoff of PME's reciprocal energy and self terms" }
+charged_vs_reference = { force = 8e-5, why = "relative RMS force, CUDA mixed PME (float grid) vs the same algorithm on Reference" }
+exclusion_scale = { value = 5e-7, why = "x the size of the cancelled exclusion terms added to the energy bound: float roundoff of subtracting an excluded pair's terms" }
+energy_floor = { value = 1e-5, why = "kJ/mol: absolute energy floor" }
+force_floor = { value = 1e-3, why = "kJ/mol/nm: |F| floor for the relative force norm, for systems with almost no interactions" }
+translation = { force = 5e-4, energy = 5e-4, why = "translation invariance of neutral systems: float noise only" }
+translation_charged = { stock_factor = 3, energy_abs = 1e-3, energy_rel = 1e-5, exclusion_factor = 4, why = "translation invariance with charges: PME's grid is not translation invariant beyond its own accuracy, so stock's error (x stock_factor) plus floors; exclusion_factor x exclusion_scale for both" }
+yardstick = { stock_factor = 2, force_floor = 1.5e-4, energy_floor = 1e-3, energy_rel = 5e-5, why = "charged systems vs stock PME converged to 1e-6: within stock_factor x stock's own error at its default tolerance, plus floors (the converted PME's accuracy does not follow the Ewald tolerance, about 1e-4 at best, and stock CUDA's float noise)" }
+witness = { factor = 2, outlier_force = 1e-4, why = "stock's CUDA platform against the same reference bounds our float error (ours may be factor x as far); above outlier_force relF the Reference result is the outlier (OpenMM's Reference neighbor list in strongly tilted boxes: with a CustomNonbondedForce, and with charged PME, e.g. e2e far_exc seed 1078591222, relF 4e-3) and stock CUDA becomes the reference" }
+finite_difference = { force_rel = 0.03, force_abs = 0.05, energy_noise_rel = 2e-6, energy_noise_offset = 10, charged_factor = 30, neutral_factor = 3, exclusion_factor = 10, why = "central differences (h = 2e-3 nm) vs the force: 3% + 0.05 kJ/mol/nm plus the energy's float noise over 2h (relative 2e-6 of |E| + 10, x30 with PME, x3 without)" }
+
+# -------------------------------------------------------------------------------------------------------------- fuzz_cuda
+[fuzz_cuda]
+force = { value = 1e-3, why = "relative RMS force, CUDA vs the converted System on Reference, at the end of a random event sequence (jumps, box changes, rewinds, thin lists): a wrong-forces screen, 30x looser than the exact-physics comparisons of e2e_forces because the trajectories include clashes' float noise; a missed-pair bug is orders of magnitude larger" }
+
+# ------------------------------------------------------------------------------------------------------ soak_concurrent
+[soak_concurrent]
+force = { value = 2e-3, why = "relative RMS force of the running mixed-precision Context vs a fresh double-precision stock CUDA Context at the end of a soak run (thin fixed lists, barostat boxes, partial position jumps): looser than e2e_forces' exact-physics comparisons because the fixed lists are chosen for a drift tolerance, not exactness; a missed-pair or stale-list bug is orders of magnitude larger. The test's real criterion is that no process hits a CUDA error." }
+
+# ---------------------------------------------------------------------------------------------------------- box_changes
+[box_changes]
+vs_fresh = { force = 1e-5, energy_rel = 1e-6, why = "relative RMS force and |dE| / max(|E|, 1) of the live Context after a box change (or a barostat run) vs a fresh Context of the same System at that box: a box change must lose nothing (the precedent of edge_cases' replaced-positions check)" }
+vs_stock = { stock_factor = 2, force_floor = 5e-4, energy_floor = 0.05, energy_rel = 5e-5, why = "vs stock PME converged to 1e-6 (double precision): within stock_factor x stock's own error at its default tolerance, with floors 5e-4 relative RMS force and 0.05 kJ/mol + energy_rel |E| (the converted PME's accuracy, as e2e_forces' yardstick: the iso 0.97 box measured 0.52 kJ/mol = 1e-5 |E| vs stock's 0.15)" }
+energy_change = { stock_factor = 2, floor = 0.05, why = "kJ/mol: the energy change from the unscaled box (what sets a barostat's acceptance, free of PME's near-constant offset) vs the same change in converged PME, within stock_factor x stock's error of that change" }
+barostat_moves = { min_accepted = 3, why = "accepted box changes in the barostat runs (400 steps quick, frequency 25): fewer means the run did not test box changes at all" }
+
+# ------------------------------------------------------------------------------------------------------- fastlmi_vacuum
+[fastlmi_vacuum]
+temperature = { sigmas = 6, why = "OpenMM's testTemperature with NoCutoff: mean kinetic energy within sigmas / sqrt(steps) relative of 3/2 n kT" }
+nve_drift = { stock_factor = 2, floor = 0.02, why = "kJ/mol/ps: |energy drift| of FastLMI at friction 0 in vacuum (united-atom chain, with and without constrained H) within stock_factor x OpenMM LangevinMiddle's, floor for runs where stock's drift is ~0" }
+nve_fluctuation = { stock_factor = 1.5, floor = 1e-3, why = "kJ/mol: std of the total energy within stock_factor x OpenMM LangevinMiddle's + floor" }
+trajectory = { position = 1e-5, velocity = 1e-4, force = 1e-5, why = "after 100 deterministic steps (friction 0) from the same state, FastLMI vs LangevinMiddle: max |dx| in nm, max |dv| in nm/ps, relative RMS force (mixed-precision roundoff over 100 steps)" }
+
+# ------------------------------------------------------------------------------------------------------------- ensemble
+[ensemble]
+sigmas = { value = 3.0, why = "physical_validation's kinetic-energy and ensemble checks, and accelerated-vs-stock mean volume / membrane area / z length, pass within this many standard errors; each check of a correct build fails about 0.3% of runs" }
+com_velocity = { max = 0.35, ratio = 3, why = "COM velocity one step after FastLMI's removal, in thermal units sqrt(kT/M): every sample below max (one Langevin step re-injects 0.063 rms per component; max over 600 values ~0.2), and the mean before removal at least ratio x the mean after" }
+acceptance = { value = 0.02, why = "MonteCarloBarostat acceptance rate (accepted per 25-step attempt), |accelerated - stock|: a gross barostat/list interaction shows here before it shows in the mean volume" }
+membrane_power = { value = 0.005, why = "each membrane block standard error must be below this fraction of its mean, else the run is too short to compare and the check fails as UNDERPOWERED" }

@@ -1,7 +1,13 @@
 import sys, os, math, numpy as np, openmm as mm
 from openmm import unit
 import vroommnb
-d = sys.argv[1]
+import argparse
+ap = argparse.ArgumentParser()
+ap.add_argument("sysdir")
+ap.add_argument("--limit", type=float, default=50.0, help="max per-atom force difference (kJ/mol/nm) allowed; the script exits 1 when it is exceeded or NaN")
+args = ap.parse_args()
+d = args.sysdir
+exceeded = None
 def load():
     s = mm.XmlSerializer.deserialize(open(d + "/system_hmr.xml").read())
     st = mm.XmlSerializer.deserialize(open(d + "/equilibrated_state.xml").read())
@@ -30,6 +36,11 @@ for k in range(int(os.environ.get("NCHK", 40))):
     worst = np.argsort(-dd)[:3]
     p = pos._value
     print(f"step {k*int(os.environ.get('EVERY', 25)):6d} dE {s.getPotentialEnergy()._value - t.getPotentialEnergy()._value:10.3f} Frel {rel:.2e} max {dd.max():9.2f} worst {worst.tolist()} pos {[np.round(p[w],2).tolist() for w in worst[:1]]}", flush=True)
-    if dd.max() > 50:
+    if not (dd.max() <= args.limit):   # NaN fails too
+        exceeded = (k, float(dd.max()))
+        print(f"FAIL: force difference {dd.max():.2f} > {args.limit} at check {k}", flush=True)
         break
     ci.step(int(os.environ.get("EVERY", 25)))
+if exceeded:
+    sys.exit(1)
+print("PASS: all force differences within", args.limit)

@@ -29,6 +29,7 @@ restart a run with the hook enabled, as it was started: OpenFE compares the stor
 refuses a stock / accelerated mismatch ("Number of forces stored in checkpoint System does not match").
 """
 import contextlib
+import contextvars
 import logging
 import sys
 import warnings
@@ -41,6 +42,7 @@ logger = logging.getLogger("vroommnb.openfe")
 _UNIT_MODULE = "openfe.protocols.openmm_rfe.hybridtop_units"
 _UNIT_CLASS = "HybridTopologyMultiStateSimulationUnit"
 _saved = {}           # original methods while enabled
+_state = {}           # enable()'s fastlmi flag
 _options = {}         # accelerate() options
 last_report = None    # check() report of the last accelerated System (for logging / tests)
 
@@ -49,17 +51,23 @@ class FastLMIDynamicsMove(mcmc.LangevinDynamicsMove):
     """openmmtools' LangevinDynamicsMove with FastLMI's fused LangevinMiddle integrator (the same BAOAB-middle scheme as
     openmm.LangevinMiddleIntegrator, which LangevinDynamicsMove uses; same settings, serialized the same way)."""
 
+    # center-of-mass removal interval of FastLMI's integrator; set by from_move() from the System's CMMotionRemover (0: none,
+    # also for a move read back from storage, whose System has no remover left)
+    com_frequency = 0
+
     def _get_integrator(self, thermodynamic_state):
         import fastlmi
-        integ = fastlmi.LangevinMiddleIntegrator(thermodynamic_state.temperature, self.collision_rate, self.timestep)
+        integ = fastlmi.LangevinMiddleIntegrator(thermodynamic_state.temperature, self.collision_rate, self.timestep,
+                                                 comFrequency=self.com_frequency)
         integ.setConstraintTolerance(self.constraint_tolerance)
         return integ
 
     @classmethod
-    def from_move(cls, move):
+    def from_move(cls, move, com_frequency=0):
         """The same move (settings) with FastLMI's integrator, built the way openmmtools deserializes moves."""
         new = cls.__new__(cls)
         new.__setstate__(move.__getstate__())
+        new.com_frequency = int(com_frequency)
         return new
 
 
@@ -100,6 +108,26 @@ def accelerate_hybrid_system(system):
     return new
 
 
+# whether the unit running in this context was accelerated: the integrator swap follows it, so a unit that falls back to
+# stock (no CUDA, unsupported System) keeps OpenMM's integrator (FastLMI is CUDA-only); per run, nested and thread-safe
+_run_accelerated = contextvars.ContextVar("vroommnb_openfe_run_accelerated", default=False)
+_com_frequency = contextvars.ContextVar("vroommnb_openfe_com_frequency", default=0)   # FastLMI's comFrequency for this run
+
+
+def _take_over_com_removal(system):
+    """FastLMI's integrator removes the center-of-mass motion itself, so (as accelerate() does) the System's CMMotionRemover
+    goes, and FastLMI removes it at the remover's frequency, at least COM_MIN_INTERVAL steps apart. Returns that frequency
+    (0: the System had no remover). Warns when the interval is lengthened."""
+    from .accelerate import _com_plan
+    freq, note = _com_plan(system)
+    for i in reversed(range(system.getNumForces())):
+        if isinstance(system.getForce(i), mm.CMMotionRemover):
+            system.removeForce(i)
+    if note:
+        warnings.warn(note, UserWarning, stacklevel=3)
+    return freq
+
+
 def _wrapped_run(orig):
     def run(self, *args, system=None, **kwargs):
         why = _skip_reason(self)
@@ -113,7 +141,21 @@ def _wrapped_run(orig):
         if why is not None:
             self._vroommnb_accelerated = False
             warnings.warn(f"vroommnb.openfe: running this unit on stock OpenMM: {why}", RuntimeWarning, stacklevel=2)
-        return orig(self, *args, system=system, **kwargs)
+        accelerated = why is None and system is not None
+        freq = 0
+        if accelerated and _state.get("fastlmi", True):
+            try:
+                import fastlmi  # noqa: F401
+                freq = _take_over_com_removal(system)
+            except ImportError:   # no FastLMI: the stock integrator keeps the System's remover
+                pass
+        token = _run_accelerated.set(accelerated)
+        token_com = _com_frequency.set(freq)
+        try:
+            return orig(self, *args, system=system, **kwargs)
+        finally:
+            _com_frequency.reset(token_com)
+            _run_accelerated.reset(token)
     run.__wrapped__ = orig
     run.__doc__ = orig.__doc__
     return run
@@ -122,13 +164,15 @@ def _wrapped_run(orig):
 def _wrapped_get_integrator(orig):
     def _get_integrator(*args, **kwargs):
         move = orig(*args, **kwargs)
+        if not _run_accelerated.get():   # a stock run (or a call outside a run): OpenMM's integrator
+            return move
         try:
             import fastlmi  # noqa: F401
         except ImportError:
             warnings.warn("vroommnb.openfe: fastlmi is not installed; keeping openmm's LangevinMiddleIntegrator", RuntimeWarning)
             return move
         if type(move) is mcmc.LangevinDynamicsMove:
-            return FastLMIDynamicsMove.from_move(move)
+            return FastLMIDynamicsMove.from_move(move, _com_frequency.get())
         return move
     _get_integrator.__wrapped__ = orig
     return staticmethod(_get_integrator)
@@ -141,10 +185,11 @@ def enable(fastlmi=True, **accelerate_options):
     import importlib
     units = importlib.import_module(_UNIT_MODULE)
     cls = getattr(units, _UNIT_CLASS)
-    _options.clear()
-    _options.update(accelerate_options)
     if _saved:
         disable()
+    _options.clear()
+    _options.update(accelerate_options)
+    _state["fastlmi"] = fastlmi
     _saved["run"] = cls.__dict__["run"]
     _saved["_get_integrator"] = cls.__dict__["_get_integrator"]
     cls.run = _wrapped_run(_saved["run"])
@@ -169,13 +214,15 @@ def is_enabled():
 
 @contextlib.contextmanager
 def enabled(**kwargs):
-    """Context manager form of enable() / disable()."""
-    was = is_enabled()
+    """Context manager form of enable() / disable(); on exit the previous state (and its options) comes back."""
+    was, prev_options, prev_fastlmi = is_enabled(), dict(_options), _state.get("fastlmi", True)
     enable(**kwargs)
     try:
         yield
     finally:
-        if not was:
+        if was:
+            enable(fastlmi=prev_fastlmi, **prev_options)
+        else:
             disable()
 
 

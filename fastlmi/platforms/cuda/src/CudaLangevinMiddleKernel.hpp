@@ -47,6 +47,7 @@ public:
     void execute(OpenMM::ContextImpl& context, const LangevinMiddleIntegrator& integrator);
     double computeKineticEnergy(OpenMM::ContextImpl& context, const LangevinMiddleIntegrator& integrator);
     void createCheckpoint(std::ostream& stream) const override;
+    unsigned long long getStepCounter() const override;
     void loadCheckpoint(std::istream& stream) override;
 private:
     // Launch the full step (incr + Part1 + settle/shake vel + Part2 + settle/shake
@@ -87,6 +88,12 @@ private:
     bool coefficientsValid = false;
     double coeffTemperature = 0, coeffFriction = 0, coeffStepSize = 0;
     double prevConstraintTolerance = -1;
+    // SHAKE non-convergence monitoring (checkShakeConvergence): execute() calls
+    // since the last check, and the totals seen so far.
+    unsigned executesSinceShakeCheck = 0;
+    unsigned long long shakeUnconvergedPositions = 0, shakeUnconvergedVelocities = 0;
+    int shakeWarnings = 0;
+    void checkShakeConvergence();
     OpenMM::ComputeArray langevinCoefficients, plannedDisplacement, comMomentumPartials, stepCount;
     // CUDA-graph capture of the per-step device work (env FASTLMI_CUDA_GRAPH=0 disables).
     // Off for the fused step, which runs eagerly on stream 0 unless

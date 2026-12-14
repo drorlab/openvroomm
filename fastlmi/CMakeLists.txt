@@ -52,7 +52,7 @@ swig_add_library(fastlmi_swig TYPE MODULE LANGUAGE python
     OUTFILE_DIR ${CMAKE_BINARY_DIR}/swig
     SOURCES python/fastlmi.i)
 set_property(TARGET fastlmi_swig PROPERTY SWIG_INCLUDE_DIRECTORIES ${OPENMM_DIR}/include ${CMAKE_SOURCE_DIR}/openmmapi/include)
-target_include_directories(fastlmi_swig PRIVATE ${OPENMM_INCLUDES} openmmapi/include)
+target_include_directories(fastlmi_swig BEFORE PRIVATE openmmapi/include ${OPENMM_INCLUDES})
 target_link_libraries(fastlmi_swig PRIVATE FastLMI ${OPENMM_LIBRARY} Python3::Module)
 set_target_properties(fastlmi_swig PROPERTIES OUTPUT_NAME "_fastlmi_swig" PREFIX "" SUFFIX ".so"
     LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/python/fastlmi

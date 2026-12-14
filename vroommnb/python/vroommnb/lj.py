@@ -5,6 +5,7 @@ from typing import List, NamedTuple, Optional
 import openmm
 
 from . import ljfit
+from .limits import MAX_TYPES
 
 _TABLE_EXPR = "acoef(type1,type2)/r^12-bcoef(type1,type2)/r^6;"
 
@@ -23,6 +24,7 @@ class LJTables(NamedTuple):
     B: List[float]
     types: List[int]       # per particle
     dispersion: float      # dispersion-correction coefficient (energy = dispersion / volume)
+    switch_mode: int = 0   # VroommNonbondedForce.POTENTIAL (0) or FORCE (1: CHARMM vfswitch on [switch, cutoff])
 
 
 def _eval_switch_integral(r, rs, rc, sigma):
@@ -85,12 +87,25 @@ def main_lj_force(system, nb=None):
             continue
         if nb_lj and f.getNumInteractionGroups() > 0:
             continue
-        if f.getEnergyFunction().replace(" ", "") == _TABLE_EXPR:
+        # fold only what one VroommNonbondedForce reproduces: periodic cutoff equal to the NonbondedForce's, the same
+        # force group, no computed values; anything else stays in OpenMM (slower, but the same physics)
+        if f.getNonbondedMethod() != openmm.CustomNonbondedForce.CutoffPeriodic or f.getNumComputedValues():
+            continue
+        if nb is not None and (abs(f.getCutoffDistance().value_in_unit(unit.nanometer)
+                                   - nb.getCutoffDistance().value_in_unit(unit.nanometer)) > 1e-9
+                               or f.getForceGroup() != nb.getForceGroup()):
+            continue
+        if f.getEnergyFunction().replace(" ", "") == _TABLE_EXPR and _table_ok(f):
             fit = None
         else:
-            try:
-                fit = ljfit.fit_custom_lj(f)
-            except ljfit.NotLJ:
+            fit = None
+            for fitter in ((ljfit.fit_custom_fswitch, ljfit.fit_custom_lj) if _has_ron_roff(f) else (ljfit.fit_custom_lj, ljfit.fit_custom_fswitch)):
+                try:
+                    fit = fitter(f)
+                    break
+                except ljfit.NotLJ:
+                    pass
+            if fit is None:
                 continue
         size = (system.getNumParticles() if f.getNumInteractionGroups() == 0
                 else max(len(f.getInteractionGroupParameters(g)[0]) for g in range(f.getNumInteractionGroups())))
@@ -99,12 +114,50 @@ def main_lj_force(system, nb=None):
     return best
 
 
+def _has_ron_roff(f):
+    names = {f.getGlobalParameterName(i).lower() for i in range(f.getNumGlobalParameters())}
+    return "ron" in names and "roff" in names
+
+
+def _table_ok(f):
+    """An acoef/bcoef force whose one per-particle parameter is the type: square, symmetric tables and integer types in range
+    (anything else goes through the general fit)."""
+    if f.getNumPerParticleParameters() != 1 or f.getPerParticleParameterName(0) != "type" or f.getNumGlobalParameters():
+        return False
+    tab = {f.getTabulatedFunctionName(i): f.getTabulatedFunction(i) for i in range(f.getNumTabulatedFunctions())}
+    if set(tab) != {"acoef", "bcoef"}:
+        return False
+    shapes = []
+    for name in ("acoef", "bcoef"):
+        if not isinstance(tab[name], openmm.Discrete2DFunction):
+            return False
+        nx, ny, v = tab[name].getFunctionParameters()
+        if nx != ny or len(v) != nx * ny or any(not math.isfinite(x) for x in v):
+            return False
+        if any(abs(v[a * nx + b] - v[b * nx + a]) > 1e-12 * (abs(v[a * nx + b]) + 1e-30) for a in range(nx) for b in range(a)):
+            return False
+        shapes.append(nx)
+    nt = shapes[0]
+    if shapes[1] != nt:
+        return False
+    for i in range(f.getNumParticles()):
+        t = f.getParticleParameters(i)[0]
+        if t != int(t) or not 0 <= t < nt:
+            return False
+    return True
+
+
 def lj_from_custom(system, nb, ci, fit):
     """CHARMM-style: LJ in a CustomNonbondedForce (NBFIX table or fitted 12-6), NonbondedForce epsilons zero."""
     from openmm import unit
     cn = system.getForce(ci)
     cutoff = cn.getCutoffDistance().value_in_unit(unit.nanometer)
     switch = cn.getSwitchingDistance().value_in_unit(unit.nanometer) if cn.getUseSwitchingFunction() else cutoff
+    fsw = fit is not None and len(fit) > 4   # CHARMM force switching (fit_custom_fswitch)
+    if fsw:
+        switch = fit[4][0]
+    if not 0 < switch <= cutoff:   # also False for NaN
+        raise UnsupportedSystem(f"the LJ force's switching distance ({switch} nm) must be positive and at most the cutoff ({cutoff} nm)")
     n = system.getNumParticles()
     if fit is None:
         tab = {cn.getTabulatedFunctionName(i): cn.getTabulatedFunction(i).getFunctionParameters()
@@ -113,7 +166,7 @@ def lj_from_custom(system, nb, ci, fit):
         A, B = list(tab["acoef"][2]), list(tab["bcoef"][2])
         types = [int(cn.getParticleParameters(i)[0]) for i in range(n)]
     else:
-        types, nt, A, B = fit
+        types, nt, A, B = fit[:4]
     lj_atoms = None
     if cn.getNumInteractionGroups() == 1:
         s1, s2 = cn.getInteractionGroupParameters(0)
@@ -127,7 +180,8 @@ def lj_from_custom(system, nb, ci, fit):
     if excl != exc:
         raise UnsupportedSystem("the LJ CustomNonbondedForce's exclusions differ from the NonbondedForce exceptions")
     lrc = 0.0
-    if cn.getUseLongRangeCorrection():
+    if cn.getUseLongRangeCorrection() and not fsw:
+        # (force switching: OpenMM integrates the force's own expression, zero beyond the cutoff, so the coefficient is 0)
         lrc = ljfit.custom_lrc_coefficient(n, types, nt, A, B, cutoff, switch, group=lj_atoms)
     if lj_atoms is not None and len(lj_atoms) < n:   # extra type nt: no LJ with anything
         A2, B2 = [0.0] * (nt + 1) ** 2, [0.0] * (nt + 1) ** 2
@@ -140,7 +194,7 @@ def lj_from_custom(system, nb, ci, fit):
     for k in range(nb.getNumParticles()):
         if nb.getParticleParameters(k)[2].value_in_unit(unit.kilojoule_per_mole) != 0.0:
             raise UnsupportedSystem("LJ both in the NonbondedForce and in a CustomNonbondedForce")
-    return LJTables(ci, cutoff, switch, nt, A, B, types, lrc)
+    return LJTables(ci, cutoff, switch, nt, A, B, types, lrc, 1 if fsw else 0)
 
 
 def lj_from_nonbonded(system, nb):
@@ -154,9 +208,13 @@ def lj_from_nonbonded(system, nb):
         _, sig, eps = nb.getParticleParameters(i)
         sig, eps = sig.value_in_unit(unit.nanometer), eps.value_in_unit(unit.kilojoule_per_mole)
         se.append((sig if eps != 0 else 0.0, eps))   # sigma is irrelevant without epsilon
+    if not 0 < switch <= cutoff:
+        raise UnsupportedSystem(f"the NonbondedForce's switching distance ({switch} nm) must be positive and at most the cutoff ({cutoff} nm)")
     classes = {}
     for k in se:
         classes[k] = classes.get(k, 0) + 1
+        if len(classes) > MAX_TYPES:   # before the nt^2 tables are allocated
+            raise UnsupportedSystem(f"more than {MAX_TYPES} distinct (sigma, epsilon) LJ types (VroommNonbondedForce supports at most {MAX_TYPES})")
     keys = sorted(classes)
     index = {k: t for t, k in enumerate(keys)}
     nt = len(keys)

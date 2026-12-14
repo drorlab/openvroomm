@@ -21,6 +21,9 @@ from openmm import app, unit
 import vroommnb
 import fastlmi
 from vroommnb import VroommNonbondedForce
+import os as _os, sys as _sys; _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), ".."))  # tests/ (tolerances.py)
+import tolerances
+TOL = tolerances.load("openmmtools")
 
 failed = []
 
@@ -85,7 +88,7 @@ f = add_charge_lambda(system, default=1.0)
 f.setGlobalParameterDefaultValue(0, 0.25)
 ref = mm.Platform.getPlatformByName("Reference")
 ctx = mm.Context(system, mm.VerletIntegrator(0.001), ref)
-report(abs(ctx.getParameter("lambda_electrostatics") - 0.25) < 1e-15, "new Context starts from the new default",
+report(abs(ctx.getParameter("lambda_electrostatics") - 0.25) < TOL["lambda_value"]["value"], "new Context starts from the new default",
        f"{ctx.getParameter('lambda_electrostatics')}")
 del ctx
 back = mm.XmlSerializer.deserialize(mm.XmlSerializer.serialize(system))
@@ -111,7 +114,7 @@ for force in system.getForces():   # what openmmtools' GlobalParameterState does
             if force.getGlobalParameterName(k) == "lambda_electrostatics":
                 force.setGlobalParameterDefaultValue(k, 0.6)
 ctx = mm.Context(system, mm.VerletIntegrator(0.001), ref)
-report(abs(ctx.getParameter("lambda_electrostatics") - 0.6) < 1e-15, "defaults set by walking getForces: Context created")
+report(abs(ctx.getParameter("lambda_electrostatics") - 0.6) < TOL["lambda_value"]["value"], "defaults set by walking getForces: Context created")
 del ctx
 system.removeForce(system.getNumForces() - 1)
 
@@ -129,7 +132,7 @@ for how, fn in (("copy.copy", copy.copy), ("copy.deepcopy", copy.deepcopy)):
     c = fn(li)
     ok = (isinstance(c, type(li)) and c.getTemperature() == 310 * unit.kelvin and c.getFriction() == 1.0 / unit.picosecond
           and c.getComFrequency() == 50 and c.getRandomNumberSeed() == 11 and c.getConstraintTolerance() == 1e-6
-          and abs(c.getStepSize().value_in_unit(unit.femtosecond) - 4) < 1e-12)
+          and abs(c.getStepSize().value_in_unit(unit.femtosecond) - 4) < TOL["step_size"]["value"])
     c.setTemperature(290 * unit.kelvin)
     ok = ok and li.getTemperature() == 310 * unit.kelvin
     report(ok, f"{how}: a FastLMI integrator with every parameter, independent of the original")
@@ -161,14 +164,14 @@ else:
                  else mm.VerletIntegrator(0.001))   # FastLMI runs on CUDA only
         cc = cache.ContextCache(platform=mm.Platform.getPlatformByName("CUDA" if have_cuda else "Reference"))
         ctx, integ2 = cc.get_context(ts, integ)
-        ok = abs(ctx.getParameter("lambda_electrostatics") - 0.3) < 1e-15 and (not have_cuda or fastlmi.LangevinMiddleIntegrator.cast(integ2) is not None)
+        ok = abs(ctx.getParameter("lambda_electrostatics") - 0.3) < TOL["lambda_value"]["value"] and (not have_cuda or fastlmi.LangevinMiddleIntegrator.cast(integ2) is not None)
         if have_cuda:
             ctx.setPositions(pos2); mm.LocalEnergyMinimizer.minimize(ctx, 10.0, 200); integ2.step(20)
         report(ok, "openmmtools: GlobalParameterState + ContextCache on the accelerated System with FastLMI",
                f"lambda {ctx.getParameter('lambda_electrostatics')}, integrator {type(integ2).__name__}")
         ts.lambda_electrostatics = 0.8
         ts.apply_to_context(ctx)
-        report(abs(ctx.getParameter("lambda_electrostatics") - 0.8) < 1e-15, "openmmtools: apply_to_context changes lambda")
+        report(abs(ctx.getParameter("lambda_electrostatics") - 0.8) < TOL["lambda_value"]["value"], "openmmtools: apply_to_context changes lambda")
     except Exception as e:
         report(False, "openmmtools: GlobalParameterState + ContextCache", repr(e)[:300])
 
@@ -218,7 +221,7 @@ else:
             dE = (sa.getPotentialEnergy() - sb.getPotentialEnergy()).value_in_unit(unit.kilojoule_per_mole)
             worst = (max(worst[0], rel), max(worst[1], abs(dE)))
             del c2
-        report(worst[0] < 1e-5 and worst[1] < 0.2, f"{label}, {mode} lists: lambda changed mid-run vs a fresh Context",
+        report(worst[0] < TOL["lambda_change"]["force"] and worst[1] < TOL["lambda_change"]["energy"], f"{label}, {mode} lists: lambda changed mid-run vs a fresh Context",
                f"worst force rel {worst[0]:.1e}, |dE| {worst[1]:.3f} kJ/mol over 4 changes")
         del c
 

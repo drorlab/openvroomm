@@ -17,6 +17,9 @@ from openmm import app, unit
 import vroommnb
 import fastlmi
 from vroommnb import VroommNonbondedForce
+import os as _os, sys as _sys; _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), ".."))  # tests/ (tolerances.py)
+import tolerances
+TOL = tolerances.load("serialization")
 
 failed = []
 
@@ -110,7 +113,7 @@ xml, back, xml2 = roundtrip(li)
 lb = fastlmi.LangevinMiddleIntegrator.cast(back)
 ok = lb is not None and xml == xml2 and (lb.getTemperature().value_in_unit(unit.kelvin), lb.getFriction().value_in_unit(unit.picosecond**-1), lb.getRandomNumberSeed(), lb.getComFrequency(),
      lb.getIntegrationForceGroups(), lb.getConstraintTolerance()) == (305.0, 2.5, 4321, 50, 0b1011, 3e-6) \
-     and abs(lb.getStepSize().value_in_unit(unit.picosecond) - 0.0035) < 1e-15
+     and abs(lb.getStepSize().value_in_unit(unit.picosecond) - 0.0035) < TOL["step_size"]["value"]
 report(ok, "FastLMI LangevinMiddleIntegrator: XML stable and every parameter restored")
 
 # 4. with a GPU: the deserialized System and integrator give the same energy and forces
@@ -129,7 +132,7 @@ try:
         it.step(10); del ctx
     (e1, f1), (e2, f2) = out
     rel = np.sqrt(np.mean(np.sum((f1 - f2) ** 2, 1)) / np.mean(np.sum(f1 ** 2, 1)))
-    report(abs(e1 - e2) <= 1e-6 * abs(e1) and rel <= 1e-5, f"{label}: deserialized System on CUDA: same energy and forces",
+    report(abs(e1 - e2) <= TOL["cuda_round_trip"]["energy"] * abs(e1) and rel <= TOL["cuda_round_trip"]["force"], f"{label}: deserialized System on CUDA: same energy and forces",
            f"dE {e2 - e1:+.2e} kJ/mol, force rel {rel:.1e}; then 10 steps each")
 except Exception as ex:
     print(f"SKIP  GPU comparison ({ex})")

@@ -37,10 +37,23 @@ struct Params {
     // whose translations by lattice vectors tile space; every image is an axis-aligned shift.
     float L[3], bx, cx, cy, hx, hy, dz, rc2, rs, invSwW, alpha, k, twoOverRc2;
     int split;            // warps per i chunk, each taking every split-th stencil column
+    int longRange;        // 1: prolate (compact) split, 0: erfc split
+    float u0;             // the reciprocal part at r = 0: u_lr(0), or 2 alpha / sqrt(pi) (erfc split)
+    // CHARMM force switching (fsw = 1; rs = on): per-term constants of Steinbach & Brooks, see ljTermT
+    int fsw;
+    float fk12, fk6, fc12, fc6, fo6, fo3;   // on^-6 off^-6, on^-3 off^-3, off^6/(off^6-on^6), off^3/(off^3-on^3), off^-6, off^-3
     int tri;              // triclinic box: the pair search enumerates images (triRanges), not the rectangular stencil
+    const float2* ljCap;  // per type pair: the LJ cap point (r1^2, E(r1)), for the energy of capped pairs (terms.cuh ljCap)
     float pe[POLY_TERMS], pf[POLY_TERMS];
     int stencil[2 * 32];
 };
+
+// 0 < r2 < rc2 as one compare instead of two (the pair kernels skip r2 = 0, coincident sites, which the exception kernel
+// handles): for r2 >= 0 (a sum of squares; NaN fails too) the float's bit pattern orders like its value, so r2 - 1 as an
+// unsigned integer is below rc2's bits - 1 exactly when 0 < r2 < rc2, and r2 = 0 wraps to the top. A separate r2 > 0
+// test cost the hot loop 1.6%.
+__device__ __forceinline__ unsigned int rcLimit(const Params& P) { return __float_as_uint(P.rc2) - 1u; }
+__device__ __forceinline__ bool inRange(float r2, unsigned int limit) { return __float_as_uint(r2) - 1u < limit; }
 
 struct PmeParams {
     int n, padded, gx, gy, gz;

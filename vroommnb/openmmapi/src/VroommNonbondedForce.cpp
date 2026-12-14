@@ -3,12 +3,28 @@
 #include "openmm/OpenMMException.h"
 #include "openmm/internal/ContextImpl.h"
 #include "openmm/internal/ForceImpl.h"
+#include <cmath>
 #include <cstdlib>
 
 using namespace VroommNB;
 using namespace std;
 
 namespace {
+
+void checkUnique(const vector<int>& v, size_t numParticles, const char* what) {
+    vector<char> seen(numParticles, 0);
+    for (int i : v) {
+        if (i < 0 || i >= (int) numParticles) throw OpenMM::OpenMMException(string("VroommNonbondedForce: ") + what + " particle out of range");
+        if (seen[i]) throw OpenMM::OpenMMException(string("VroommNonbondedForce: ") + what + " lists particle " + to_string(i) + " more than once");
+        seen[i] = 1;
+    }
+}
+
+// the switch of the alchemical LJ terms: positive and finite (not above the cutoff: that means no switch)
+void checkSwitch(double sw, const char* what) {
+    if (!(sw > 0) || !std::isfinite(sw))
+        throw OpenMM::OpenMMException(string("VroommNonbondedForce: the ") + what + " switching distance must be positive and finite (use the cutoff for no switch)");
+}
 
 class VroommNonbondedForceImpl : public OpenMM::ForceImpl {
 public:
@@ -39,7 +55,6 @@ public:
             chargesChanged = values[p] != lastValues[p];
         }
         const bool first = lastValues.empty();
-        lastValues = values;
         // the first evaluation sets every charge; later lambda changes only recompute the offset particles and
         // exceptions, on the device (no host loops over all particles, no synchronous uploads)
         if (chargesChanged && deviceOffsets && !first) kernel.getAs<CalcVroommNonbondedForceKernel>().setChargeParameterValues(values);
@@ -55,6 +70,7 @@ public:
             kernel.getAs<CalcVroommNonbondedForceKernel>().setHybridValues(context.getParameter(owner.getHybridLambdaParameter(0)),
                 context.getParameter(owner.getHybridLambdaParameter(1)), context.getParameter(owner.getHybridLambdaParameter(2)), alpha);
         }
+        lastValues = values;   // published only once every update above succeeded: a failure is retried at the next evaluation
     }
     void pushCharges(OpenMM::ContextImpl& context) {
         vector<double> q(owner.getNumParticles());
@@ -74,8 +90,10 @@ public:
         kernel.getAs<CalcVroommNonbondedForceKernel>().setCharges(q, cp);
     }
     void updateParametersInContext(OpenMM::ContextImpl& context) {
+        // the device tables first: if they cannot be rebuilt the old ones are kept (the kernel swaps only on success), and
+        // nothing has been pushed yet
+        if (deviceOffsets) deviceOffsets = kernel.getAs<CalcVroommNonbondedForceKernel>().setChargeOffsetTables(owner);   // new base charges
         pushCharges(context);
-        if (deviceOffsets) kernel.getAs<CalcVroommNonbondedForceKernel>().setChargeOffsetTables(owner);   // new base charges
         context.systemChanged();
     }
     double calcForcesAndEnergy(OpenMM::ContextImpl& context, bool includeForces, bool includeEnergy, int groups) override {
@@ -130,6 +148,10 @@ void VroommNonbondedForce::setTypeTable(int n, const vector<double>& a, const ve
 }
 
 int VroommNonbondedForce::addException(int particle1, int particle2, double chargeProd, double sigma, double epsilon) {
+    if (particle1 == particle2)
+        throw OpenMM::OpenMMException("VroommNonbondedForce: an exception needs two different particles (got " + to_string(particle1) + " twice)");
+    if (particle1 < 0 || particle2 < 0)
+        throw OpenMM::OpenMMException("VroommNonbondedForce: exception particle index out of range");
     exclusions.emplace_back(particle1, particle2);
     exceptionChargeProds.push_back(chargeProd);
     const double s6 = sigma * sigma * sigma * sigma * sigma * sigma;
@@ -214,6 +236,9 @@ void VroommNonbondedForce::setSoftcore(const string& lambdaParameter, const stri
     if (!groupS.empty() && groupS != S)
         throw OpenMM::OpenMMException("VroommNonbondedForce: soft-core and intramolecular groups must be the same alchemical group");
     if (usesHybridSoftcore()) throw OpenMM::OpenMMException("VroommNonbondedForce: setSoftcore cannot be combined with setHybridSoftcore");
+    checkSwitch(switchDistance, "soft-core");
+    checkUnique(S, charges.size(), "the soft-core group");
+    checkUnique(T, charges.size(), "the soft-core environment");
     vector<char> inS(charges.size(), 0);
     for (int i : S) { if (i < 0 || i >= (int) charges.size()) throw OpenMM::OpenMMException("VroommNonbondedForce: soft-core particle out of range"); inS[i] = 1; }
     for (int j : T) { if (j < 0 || j >= (int) charges.size() || inS[j]) throw OpenMM::OpenMMException("VroommNonbondedForce: soft-core groups must be disjoint"); }
@@ -234,6 +259,8 @@ void VroommNonbondedForce::setIntraLJ(const vector<int>& S, int numTypes, const 
     if (!groupS.empty() && groupS != S)
         throw OpenMM::OpenMMException("VroommNonbondedForce: soft-core and intramolecular groups must be the same alchemical group");
     for (int v : t) if (v < 0 || v >= numTypes) throw OpenMM::OpenMMException("VroommNonbondedForce: intramolecular LJ type out of range");
+    checkSwitch(switchDistance, "intramolecular LJ");
+    checkUnique(S, charges.size(), "the intramolecular LJ group");
     if (usesHybridSoftcore()) throw OpenMM::OpenMMException("VroommNonbondedForce: setIntraLJ cannot be combined with setHybridSoftcore");
     groupS = S; intraNumTypes = numTypes; intraTypes = t; intraA = A; intraB = B; intraSwitch = switchDistance;
 }
@@ -262,6 +289,9 @@ void VroommNonbondedForce::setHybridSoftcore(int form, const string& lambdaCore,
         if (epsilonA[k] < 0 || epsilonB[k] < 0) throw OpenMM::OpenMMException("VroommNonbondedForce: hybrid soft-core epsilon must be >= 0");
     }
     for (int v : t) if (v < 0 || v >= nt) throw OpenMM::OpenMMException("VroommNonbondedForce: hybrid soft-core type out of range");
+    checkSwitch(switchDistance, "hybrid soft-core");
+    checkUnique(S, charges.size(), "the hybrid soft-core group");
+    checkUnique(T, charges.size(), "the hybrid soft-core environment");
     vector<char> inS(charges.size(), 0);
     for (int i : S) { if (i < 0 || i >= (int) charges.size()) throw OpenMM::OpenMMException("VroommNonbondedForce: hybrid soft-core particle out of range"); inS[i] = 1; }
     for (int j : T) {
@@ -284,8 +314,14 @@ void VroommNonbondedForce::setPairListParameters(int mode, double skin, int rebu
     if (!(skin > 0) || !(pruneBuffer > 0) || pruneBuffer > skin || rebuildEvery < 1 || pruneEvery < 1 || pruneEvery > rebuildEvery)
         throw OpenMM::OpenMMException("VroommNonbondedForce: pair lists need 0 < pruneBuffer <= skin and 1 <= pruneEvery <= rebuildEvery");
     listMode = mode; listSkin = skin; listRebuildEvery = rebuildEvery; listPruneBuffer = pruneBuffer; listPruneEvery = pruneEvery;
+    listTemperature = listStepSize = 0;   // the new lists were chosen for unknown conditions
 }
 
+void VroommNonbondedForce::setPairListConditions(double temperature, double stepSize) {
+    if (!(temperature >= 0) || !(stepSize >= 0) || !std::isfinite(temperature) || !std::isfinite(stepSize))
+        throw OpenMM::OpenMMException("VroommNonbondedForce: the pair lists' temperature and step size must be finite and >= 0 (0 = unknown)");
+    listTemperature = temperature; listStepSize = stepSize;
+}
 void VroommNonbondedForce::updateParametersInContext(OpenMM::Context& context) {
     dynamic_cast<VroommNonbondedForceImpl&>(getImplInContext(context)).updateParametersInContext(getContextImpl(context));
 }

@@ -54,6 +54,7 @@ void VroommNonbondedForceProxy::serialize(const void* object, SerializationNode&
     node.setDoubleProperty("cutoff", f.getCutoffDistance());
     node.setDoubleProperty("switchingDistance", f.getSwitchingDistance());
     node.setDoubleProperty("ewaldAlpha", f.getEwaldAlpha());
+    node.setIntProperty("switchMode", f.getSwitchMode());
     node.setDoubleProperty("columnWidth", f.getColumnWidth());
     node.setDoubleProperty("ljFloor", f.getLJFloor());
     node.setDoubleProperty("dispersionCoefficient", f.getDispersionCoefficient());
@@ -62,7 +63,8 @@ void VroommNonbondedForceProxy::serialize(const void* object, SerializationNode&
     putList(node, "TableB", f.getTableB());
     node.createChildNode("PairList").setIntProperty("mode", f.getPairListMode()).setDoubleProperty("skin", f.getPairListSkin())
         .setIntProperty("rebuildEvery", f.getPairListRebuildEvery()).setDoubleProperty("pruneBuffer", f.getPairListPruneBuffer())
-        .setIntProperty("pruneEvery", f.getPairListPruneEvery());
+        .setIntProperty("pruneEvery", f.getPairListPruneEvery())
+        .setDoubleProperty("temperature", f.getPairListTemperature()).setDoubleProperty("stepSize", f.getPairListStepSize());
     SerializationNode& particles = node.createChildNode("Particles");
     for (int i = 0; i < f.getNumParticles(); i++) {
         double q; int t;
@@ -164,11 +166,13 @@ void* VroommNonbondedForceProxy::deserialize(const SerializationNode& node) cons
         f->setName(node.getStringProperty("name", f->getName()));
         f->setColumnWidth(node.getDoubleProperty("columnWidth"));
         f->setLJFloor(node.getDoubleProperty("ljFloor"));
+        f->setSwitchMode(node.getIntProperty("switchMode", 0));
         f->setDispersionCoefficient(node.getDoubleProperty("dispersionCoefficient"));
         if (version >= 2) {
             const SerializationNode& pl = node.getChildNode("PairList");
             f->setPairListParameters(pl.getIntProperty("mode"), pl.getDoubleProperty("skin"), pl.getIntProperty("rebuildEvery"),
                                      pl.getDoubleProperty("pruneBuffer"), pl.getIntProperty("pruneEvery"));
+            f->setPairListConditions(pl.getDoubleProperty("temperature", 0.0), pl.getDoubleProperty("stepSize", 0.0));   // absent in older files: unknown
         }
         const int numTypes = node.getIntProperty("numTypes");
         if (numTypes > 0)

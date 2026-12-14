@@ -29,9 +29,22 @@ fi
 DOXYGEN=$W/tools/bin/doxygen; $DOXYGEN --version
 
 # OpenMM 8.6.1 + patches
-if [ ! -d $W/openmm/.git ]; then
+# The marker (written only after every patch applied) records the base tag and its commit and a digest of patches/*.patch;
+# a checkout whose marker differs, is missing, or is mid-am is deleted and cloned again.
+PATCH_DIGEST=$(cat /src/patches/*.patch | sha256sum | cut -d' ' -f1)
+MARKER=$W/openmm.build-marker
+reuse=0
+if [ -d $W/openmm/.git ] && [ -f $MARKER ] && [ ! -d $W/openmm/.git/rebase-apply ]; then
+  base=$(git -C $W/openmm rev-parse "$OPENMM_TAG^{commit}" 2>/dev/null || echo none)
+  [ "$(cat $MARKER)" = "tag=$OPENMM_TAG base=$base patches=$PATCH_DIGEST" ] && reuse=1
+fi
+if [ $reuse = 0 ]; then
+  rm -rf $W/openmm $MARKER
   git clone -q --depth 1 --branch $OPENMM_TAG https://github.com/openmm/openmm.git $W/openmm
+  base=$(git -C $W/openmm rev-parse "$OPENMM_TAG^{commit}")
   git -C $W/openmm -c user.name=openvroomm -c user.email=openvroomm@localhost am /src/patches/*.patch
+  echo "tag=$OPENMM_TAG base=$base patches=$PATCH_DIGEST" > $MARKER
+  rm -rf $W/build-* $W/prefix-*   # built from the old sources
 fi
 
 for PY in $PYTHONS; do
@@ -61,11 +74,19 @@ done
 
 # auditwheel: the CUDA driver and the nvidia-* pip libraries stay external (found through RPATH at run time).
 # `auditwheel show` (no --exclude) then prints linux_x86_64 because of them; its symbol policy line is the check.
-for whl in $W/raw-*/*.whl; do
-  auditwheel repair --plat manylinux2014_x86_64 -w /out \
-    --exclude libcuda.so.1 --exclude libcudart.so.12 --exclude libnvrtc.so.12 --exclude 'libnvrtc-builtins.so.12*' \
-    --exclude libcufft.so.11 "$whl"
+# only the wheels of this build's Pythons (not raw-* directories left by earlier runs with other PYTHONS)
+rm -rf $W/repaired && mkdir -p $W/repaired
+for PY in $PYTHONS; do
+  for whl in $W/raw-$PY/*.whl; do
+    auditwheel repair --plat manylinux2014_x86_64 -w $W/repaired \
+      --exclude libcuda.so.1 --exclude libcudart.so.12 --exclude libnvrtc.so.12 --exclude 'libnvrtc-builtins.so.12*' \
+      --exclude libcufft.so.11 "$whl"
+  done
 done
-for whl in /out/*.whl; do auditwheel show "$whl"; done 2>&1 | tee /out/auditwheel_show.txt
-/opt/python/cp312-cp312/bin/python /src/wheels/check_symbols.py /out/*.whl 2>&1 | tee /out/symbols.txt
-(cd /out && sha256sum *.whl && ls -l *.whl) | tee /out/SHA256SUMS
+WHEELS=$(cd $W/repaired && ls *.whl)
+for whl in $WHEELS; do rm -f /out/$whl; cp $W/repaired/$whl /out/$whl; done
+for whl in $WHEELS; do auditwheel show "/out/$whl"; done 2>&1 | tee /out/auditwheel_show.txt
+(cd /out && /opt/python/cp312-cp312/bin/python /src/wheels/check_symbols.py $WHEELS) 2>&1 | tee /out/symbols.txt
+(cd /out && sha256sum $WHEELS > SHA256SUMS)   # checksums only: no ls output in the file
+(cd /out && ls -l $WHEELS)
+cat /out/SHA256SUMS

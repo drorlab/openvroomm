@@ -16,6 +16,9 @@ import openmm as mm
 from openmm import unit
 import vroommnb
 from vroommnb import VroommNonbondedForce, listbuffer
+import os as _os, sys as _sys; _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), ".."))  # tests/ (tolerances.py)
+import tolerances
+TOL = tolerances.load("list_tolerance")
 
 failed = []
 def report(ok, name, msg=""):
@@ -59,8 +62,10 @@ for d in sys.argv[1:]:
     sys_l = mm.XmlSerializer.deserialize(mm.XmlSerializer.serialize(stock))
     t = time.time(); sys_l, integ = vroommnb.accelerate(sys_l, integrator(), box=st, list_tolerance=0.005)
     lc = listbuffer.last_choice
+    est = lc.get("estimate") if lc else None   # None on a cache hit (the choice was read back, not estimated)
+    drift = f"estimated drift {est.total.drift:.4f} kJ/mol/ps/atom" if est is not None else "cached choice"
     print(f"INFO  {name}: chosen in {time.time() - t:.0f} s: skin {lc['skin']} nm every {lc['rebuild_every']}, buffer "
-          f"{lc['prune_buffer']} nm every {lc['prune_every']}; estimated drift {lc['estimate'].total.drift:.4f} kJ/mol/ps/atom", flush=True)
+          f"{lc['prune_buffer']} nm every {lc['prune_every']}; {drift}", flush=True)
     a = context(sys_l, integ, st)
     b = context(sys_l, mm.VerletIntegrator(1e-8), st, {"VROOMMNB_ALGO": "fused"})   # the same System, exact search
     worst_f = worst_e = 0.0
@@ -68,14 +73,18 @@ for d in sys.argv[1:]:
         integ.step(3)
         b.setPositions(a.getState(getPositions=True).getPositions())
         ea, fa = ef(a); eb, fb = ef(b)
-        worst_f = max(worst_f, frel(fa, fb)); worst_e = max(worst_e, abs(ea - eb))
-    report(worst_f < 2e-5, f"{name}: dynamics vs exact search (60 checks)", f"worst force rel RMS {worst_f:.1e}, worst |dE| {worst_e:.3f} kJ/mol")
+        df, de = frel(fa, fb), abs(ea - eb)
+        if not (np.isfinite(df) and np.isfinite(de)):   # max() would drop a NaN: report the first bad frame
+            worst_f = worst_e = float("inf"); print(f"INFO  {name}: non-finite at check {k}", flush=True); break
+        worst_f = max(worst_f, df); worst_e = max(worst_e, de)
+    report(worst_f < TOL["dynamics"]["force"] and worst_e < TOL["dynamics"]["energy"], f"{name}: dynamics vs exact search (60 checks)",
+           f"worst force rel RMS {worst_f:.1e}, worst |dE| {worst_e:.3f} kJ/mol")
     # 2. minimization with the fixed-interval lists
     m = context(sys_l, mm.VerletIntegrator(0.001), st)
     e0 = ef(m)[0]; mm.LocalEnergyMinimizer.minimize(m, 10.0, 200)
     pos = m.getState(getPositions=True).getPositions(); e1, f1 = ef(m)
     b.setPositions(pos); e2, f2 = ef(b)
-    report(e1 < e0 and frel(f1, f2) < 2e-5 and abs(e1 - e2) < 1.0, f"{name}: minimization with fixed-interval lists",
+    report(e1 < e0 and frel(f1, f2) < TOL["minimization"]["force"] and abs(e1 - e2) < TOL["minimization"]["energy"], f"{name}: minimization with fixed-interval lists",
            f"E {e0:.0f} -> {e1:.0f}; at the final positions vs exact: dE {e1 - e2:+.3f} kJ/mol, force rel {frel(f1, f2):.1e}")
     del m
     # 3. getState mid-run (an evaluation without a step): the run continues correctly
@@ -83,7 +92,7 @@ for d in sys.argv[1:]:
         integ.step(7); a.getState(getEnergy=True)
     integ.step(5); b.setPositions(a.getState(getPositions=True).getPositions())
     ea, fa = ef(a); eb, fb = ef(b)
-    report(frel(fa, fb) < 2e-5, f"{name}: getState between steps", f"force rel {frel(fa, fb):.1e}, dE {ea - eb:+.3f} kJ/mol")
+    report(frel(fa, fb) < TOL["get_state"]["force"], f"{name}: getState between steps", f"force rel {frel(fa, fb):.1e}, dE {ea - eb:+.3f} kJ/mol")
     del a, b
     # 4. speed
     import fastlmi
@@ -96,7 +105,11 @@ for d in sys.argv[1:]:
             t = time.time(); ig.step(3000); c.getState(getEnergy=True); dt = time.time() - t
             out[label].append(3000 * 0.0035e-3 / (dt / 86400)); del c
     g = np.mean(out["list_tolerance"]) / np.mean(out["default"]) - 1
-    report(g > 0, f"{name}: speed", f"default {np.mean(out['default']):.1f}, list_tolerance {np.mean(out['list_tolerance']):.1f} ns/day ({100 * g:+.1f}%)")
+    # speed is reported, not asserted: a busy GPU or a system that favours strict lists can flip a small difference
+    print(f"INFO  {name}: speed: default {np.mean(out['default']):.1f}, list_tolerance {np.mean(out['list_tolerance']):.1f} ns/day "
+          f"({100 * g:+.1f}%; 2 interleaved repeats)", flush=True)
 
+if len(sys.argv) < 2:
+    failed.append("no system directories given")
 print("ALL PASS" if not failed else "FAILED: " + "; ".join(failed))
 sys.exit(1 if failed else 0)

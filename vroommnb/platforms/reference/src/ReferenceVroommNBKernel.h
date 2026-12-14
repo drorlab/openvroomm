@@ -12,7 +12,7 @@ namespace VroommNB {
  * what the CUDA kernels compute (platforms/cuda/src is the definition), for testing without a GPU and for
  * OpenMM's L-BFGS minimizer, which re-evaluates the System on a CPU Context when the GPU's fixed-point force sums
  * overflow. Speed is not a goal. Differences from the CUDA kernels (see ARCHITECTURE.md):
- *   - none in the LJ: the per-pair cap (LJ_FR_CAP / LJ_E_CAP) is applied as on the GPU, so the minimizer's CPU fallback
+ *   - none in the LJ: the per-pair cap (vroommnb/internal/LJCap.h) is applied as on the GPU, so the minimizer's CPU fallback
  *     evaluates the same energy function as the GPU;
  *   - soft-core / intramolecular LJ (setSoftcore, setIntraLJ) are not implemented: initialize() throws. The hybrid-
  *     topology soft-core (setHybridSoftcore) is (hybrid(), mirroring kernels/alchemical.cuh's hybridKernel and
@@ -35,11 +35,13 @@ private:
     // ds/dr / r; the long-range part L(r) = 1/r - s(r) inside the cutoff (1/r beyond) and dL/dr / r
     void shortRange(double r, double& s, double& dsr) const;
     void longRangePart(double r, double& L, double& dLr) const;
-    // switched LJ of one pair: energy and force/r
+    // switched, capped LJ of one pair: energy and force/r
     void ljPair(int ti, int tj, double r, double& e, double& fr) const;
     int n = 0, nt = 0;
+    int switchMode = 0;   // VroommNonbondedForce::SwitchMode
     double cutoff = 0, switchDistance = 0, alpha = 0, dispersionCoefficient = 0;
     std::vector<double> charges, tableA, tableB;
+    std::vector<double> capS1, capE1;   // per type pair: the LJ cap point r1^2, E(r1) (vroommnb/internal/LJCap.h)
     std::vector<int> types;
     // exceptions: pairs, chargeProds, LJ; exRepeat = 1 for repeats of an earlier exception's pair (see exceptions())
     std::vector<int> exA, exB;

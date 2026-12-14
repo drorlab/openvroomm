@@ -32,6 +32,9 @@ using namespace OpenMM;
 
 %import(module="openmm") "swig/OpenMMSwigHeaders.i"
 
+%feature("docstring") VroommNB::VroommNonbondedForce::cast "The VroommNonbondedForce behind a Force reference (e.g. from System.getForce), or None.
+The result is a borrowed reference: it does not own the force, so the owner (the System or Force passed in) must outlive it. Using it after the owner is gone is undefined."
+
 namespace VroommNB {
 class VroommNonbondedForce : public OpenMM::Force {
 public:
@@ -58,6 +61,8 @@ public:
     int addExceptionParameterOffset(const std::string& parameter, int exceptionIndex, double chargeProdScale);
     void setExceptionChargeProd(int index, double chargeProd);
     void setLJFloor(double r);
+    void setSwitchMode(int mode);
+    int getSwitchMode() const;
     double getLJFloor() const;
     int getNumExclusions() const;
     double getCutoffDistance() const;
@@ -113,5 +118,8 @@ public:
     int getPairListRebuildEvery() const;
     double getPairListPruneBuffer() const;
     int getPairListPruneEvery() const;
+    void setPairListConditions(double temperature, double stepSize);
+    double getPairListTemperature() const;
+    double getPairListStepSize() const;
 };
 }

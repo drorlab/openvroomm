@@ -134,6 +134,7 @@ outputs:
       host:
         - python
         - ${{ pin_subpackage('openmm', exact=True) }}
+        - ${{ pin_subpackage('fastlmi', exact=True) }}
         - cuda-version 12.4.*
         - cuda-cudart-dev
         - cuda-driver-dev

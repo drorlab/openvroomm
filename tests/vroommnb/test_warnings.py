@@ -40,6 +40,24 @@ w = run(water_box(), lmi())
 report(len(w) == 1 and "positions" in w[0], "default lists without positions: warned (falls back to exact lists)", str(w))
 w = run(water_box(), None)
 report(w == [], "integrator None: no warning", str(w))
+
+
+def com_notes(system, frequency):
+    for f in system.getForces():
+        if isinstance(f, mm.CMMotionRemover):
+            f.setFrequency(frequency)
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")
+        _, integ = vroommnb.accelerate(system, lmi(), list_tolerance=None)
+    notes = [str(x.message) for x in w if not issubclass(x.category, PerformanceWarning) and "center-of-mass" in str(x.message)]
+    return notes, integ.getComFrequency()
+
+
+notes, freq = com_notes(water_box(), 1)   # createSystem's CMMotionRemover: every step
+report(len(notes) == 1 and "every 100 steps" in notes[0] and "setComFrequency(1)" in notes[0] and freq == 100,
+       "CMMotionRemover every step: removal every 100 steps, with a note saying so and how to keep it", f"{freq} {notes}")
+notes, freq = com_notes(water_box(), 250)
+report(notes == [] and freq == 250, "CMMotionRemover every 250 steps: kept, no note", f"{freq} {notes}")
 w = run(water_box(), mm.VerletIntegrator(0.001))   # no LangevinMiddle: exact lists, no list warning
 report(len(w) == 1 and "VerletIntegrator" in w[0], "VerletIntegrator: warned", str(w))
 s = water_box()

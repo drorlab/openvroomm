@@ -85,6 +85,8 @@ public:
     virtual double computeKineticEnergy(OpenMM::ContextImpl& context, const LangevinMiddleIntegrator& integrator) = 0;
     /** Save/restore private integrator state not owned by OpenMM's platform. */
     virtual void createCheckpoint(std::ostream& stream) const = 0;
+    /** The 64-bit noise step counter (blocking device read). */
+    virtual unsigned long long getStepCounter() const = 0;
     virtual void loadCheckpoint(std::istream& stream) = 0;
 };
 

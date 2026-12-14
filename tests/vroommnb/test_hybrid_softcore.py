@@ -28,9 +28,15 @@ from openmm import unit
 
 import vroommnb
 from vroommnb import alchemical
+import os as _os, sys as _sys; _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), ".."))  # tests/ (tolerances.py)
+import tolerances
+TOL = tolerances.load("hybrid_softcore")
 
 D = sys.argv[1]
-PARTS = set(sys.argv[2:]) or {"pairs", "full", "dyn", "serial", "offsets"}
+VALID_PARTS = ("pairs", "full", "dyn", "serial", "offsets")
+PARTS = set(sys.argv[2:]) or set(VALID_PARTS)
+if len(sys.argv) < 2 or PARTS - set(VALID_PARTS):
+    sys.exit(f"usage: test_hybrid_softcore.py DIR [parts]; unknown part(s) {sorted(PARTS - set(VALID_PARTS))}, valid: {', '.join(VALID_PARTS)}")
 system0 = mm.XmlSerializer.deserialize(open(os.path.join(D, "hybrid_system.xml")).read())
 state0 = mm.XmlSerializer.deserialize(open(os.path.join(D, "hybrid_state.xml")).read())
 sched = json.load(open(os.path.join(D, "schedule.json")))
@@ -41,6 +47,14 @@ REF = mm.Platform.getPlatformByName("Reference")
 hyb_i = next(i for i, f in enumerate(system0.getForces()) if alchemical.hybrid_form(f) is not None)
 HF = system0.getForce(hyb_i)
 FAILS = []
+COUNTS = {p: 0 for p in VALID_PARTS}   # checks executed per part
+CUR = [None]
+
+
+def fmax(*vals):
+    """max() that propagates NaN / inf (plain max() silently skips a NaN that is not first)."""
+    vals = [float(v) for v in vals]
+    return next((v for v in vals if not math.isfinite(v)), max(vals))
 
 
 def copy(s):
@@ -69,6 +83,9 @@ def ctx(s, plat, prec=None):
 
 
 def check(name, ok, msg):
+    ok = bool(ok)
+    if CUR[0] is not None:
+        COUNTS[CUR[0]] += 1
     print(("PASS " if ok else "FAIL ") + name + ": " + msg, flush=True)
     if not ok:
         FAILS.append(name)
@@ -84,12 +101,14 @@ print(f"hybrid force {hyb_i}: form {alchemical.hybrid_form(HF)}, {HF.getNumInter
 
 # ---------------------------------------------------------------------------------------------------------------- pairs
 if "pairs" in PARTS:
+    CUR[0] = "pairs"
     core = [i for i in S if flag[i] == 0]; old = [i for i in S if flag[i] == 1]; new = [i for i in S if flag[i] == 2]
-    excl = set(ss_excl)
+    ss_set, st_set = {tuple(sorted(x)) for x in ss_excl}, {tuple(sorted(x)) for x in st_excl}
     def pick(A, B, same):
+        excl = ss_set if same else st_set   # S-S pairs: S-S exclusions; S-T pairs: S-T exclusions
         for a in A:
             for b in B:
-                if a != b and (min(a, b), max(a, b)) not in excl and (not same or True):
+                if a != b and (min(a, b), max(a, b)) not in excl:
                     return a, b
         return None
     classes = {"old-env": (old, T[:50], False), "new-env": (new, T[:50], False), "core-env": (core, T[:50], False),
@@ -159,12 +178,15 @@ if "pairs" in PARTS:
                     e, f = (e_py, f0) if k == "python" else res[k]
                     de = abs(e - e0) / max(1.0, abs(e0))
                     df = float(np.max(np.abs(f - f0))) / max(1.0, float(np.max(np.abs(f0))))
-                    if k == "vroomm-cuda" and np.max(np.abs(f0)) > 1e8:
+                    if k == "vroomm-cuda" and np.max(np.abs(f0)) > TOL["pairs_cuda_force_cap"]["value"]:
                         df = 0.0   # beyond OpenMM's fixed-point force buffer (2^31 kJ/mol/nm, in every CUDA build)
                     # tolerance: double vs double, or fp32 (CUDA: also the float rounding of the positions, ~3e-7 nm,
                     # amplified 12-13x by the r^-12 wall at short range)
-                    tol = 1e-9 if k == "python" else (1e-10 if k == "vroomm-ref" else 2e-5 + 13 * 3e-7 / r)
+                    tol = TOL["pairs_python"]["value"] if k == "python" else (TOL["pairs_reference"]["value"] if k == "vroomm-ref" else TOL["pairs_cuda"]["base"] + TOL["pairs_cuda"]["amplification"] * TOL["pairs_cuda"]["position_rounding"] / r)
                     w = worst.setdefault((cname, k), [0.0, 0.0, None, 0.0, 0.0])
+                    if not (math.isfinite(de) and math.isfinite(df)):
+                        w[3] = w[4] = float("inf"); w[0] = w[1] = float("nan"); w[2] = (lv, r, e0, e)
+                        continue
                     if de / tol > w[3]:
                         w[3] = de / tol; w[0] = de; w[2] = (lv, r, e0, e)
                     if df / tol > w[4]:
@@ -172,7 +194,7 @@ if "pairs" in PARTS:
         print(f"  {cname} (particles {a}, {b}): {len(lams)} lambda states x {len(rs)} distances, {nquad} points in the "
               f"quadratic branch", flush=True)
     for (cname, k), (de, df, where, re_, rf_) in sorted(worst.items()):
-        check(f"pairs {cname} {k}", re_ <= 1 and rf_ <= 1,
+        check(f"pairs {cname} {k}", re_ <= 1 and rf_ <= 1 and math.isfinite(de) and math.isfinite(df),
               f"worst rel |dE| {de:.2e} (at lambda {where[0] if where else '-'}, r {where[1] if where else '-'}; {re_:.2f} of "
               f"the tolerance), worst rel |dF| {df:.2e} ({rf_:.2f} of the tolerance)")
 
@@ -194,6 +216,7 @@ def evaluate(c, pos, box):
 
 
 if "full" in PARTS:
+    CUR[0] = "full"
     t0 = time.time()
     stock = copy(system0)
     for i in reversed(range(stock.getNumForces())):
@@ -235,13 +258,15 @@ if "full" in PARTS:
         print(f" {r['snap']:4d} {r['state']:5d} {r['E_stock']:16.3f} {r['dE_nat']:12.3f} {r['dE_omm']:12.3f} | "
               f"{r['ddU_nat']:9.4f} {r['ddU_omm']:9.4f} | {r['nat_vs_omm']:9.4f} | {r['frms_nat']:.2e} {r['frms_omm']:.2e} "
               f"{r['f_nat_vs_omm']:.2e} {r['f_hyb_nat_vs_omm']:.2e}", flush=True)
-    worst_dd = max(abs(r["ddU_nat"]) for r in rows); worst_do = max(abs(r["ddU_omm"]) for r in rows)
-    spread = max(abs(r["nat_vs_omm"] - rows[(r["snap"]) * NSTATES]["nat_vs_omm"]) for r in rows)
-    check("full dU between states (native vs stock double)", worst_dd <= max(0.05, 1.5 * worst_do),
+    bad = [(r["snap"], r["state"], k) for r in rows for k, v in r.items() if not math.isfinite(v)]
+    check("full all values finite", not bad, f"{len(bad)} non-finite entries" + (f", first {bad[0]}" if bad else ""))
+    worst_dd = fmax(*(abs(r["ddU_nat"]) for r in rows)); worst_do = fmax(*(abs(r["ddU_omm"]) for r in rows))
+    spread = fmax(*(abs(r["nat_vs_omm"] - rows[(r["snap"]) * NSTATES]["nat_vs_omm"]) for r in rows))
+    check("full dU between states (native vs stock double)", worst_dd <= max(TOL["full_dU"]["floor"], TOL["full_dU"]["factor"] * worst_do),
           f"worst |dU error| native {worst_dd:.4f} kJ/mol, soft-core in OpenMM {worst_do:.4f}")
-    check("full native vs OpenMM soft-core, lambda dependence", spread <= 0.02,
+    check("full native vs OpenMM soft-core, lambda dependence", spread <= TOL["full_lambda_spread"]["value"],
           f"worst change of E_native - E_omm across states {spread:.4f} kJ/mol")
-    check("full forces", max(r["frms_nat"] for r in rows) <= 1.2 * max(r["frms_omm"] for r in rows) + 1e-6,
+    check("full forces", fmax(*(r["frms_nat"] for r in rows)) <= TOL["full_forces"]["factor"] * fmax(*(r["frms_omm"] for r in rows)) + TOL["full_forces"]["absolute"],
           f"worst rel RMS vs stock: native {max(r['frms_nat'] for r in rows):.2e}, omm {max(r['frms_omm'] for r in rows):.2e}; "
           f"native vs omm {max(r['f_nat_vs_omm'] for r in rows):.2e}, hybrid atoms {max(r['f_hyb_nat_vs_omm'] for r in rows):.2e}")
     # the plugin's Reference kernel on the full System (double precision) vs its CUDA kernel, one snapshot, 3 states
@@ -254,11 +279,12 @@ if "full" in PARTS:
         fa = np.array(a_.getForces(asNumpy=True)._value); fb = np.array(b_.getForces(asNumpy=True)._value)
         de = a_.getPotentialEnergy()._value - b_.getPotentialEnergy()._value
         rel = float(np.sqrt(np.mean(np.sum((fa - fb) ** 2, axis=1)) / np.mean(np.sum(fa ** 2, axis=1))))
-        check(f"full Reference vs CUDA, state {s}", abs(de) < 1.0 and rel < 1e-4, f"dE {de:.4f} kJ/mol, force rel RMS {rel:.2e}")
+        check(f"full Reference vs CUDA, state {s}", abs(de) < TOL["full_reference_cuda"]["energy"] and rel < TOL["full_reference_cuda"]["force"], f"dE {de:.4f} kJ/mol, force rel RMS {rel:.2e}")
     del c_ref, c_stock, c_nat, c_omm
 
 # ------------------------------------------------------------------------------------------------------------------ dyn
 if "dyn" in PARTS:
+    CUR[0] = "dyn"
     import fastlmi
     nat, omm = accel(system0, True), accel(system0, False)
     for s in (2, 5, 8):
@@ -276,21 +302,22 @@ if "dyn" in PARTS:
             co.setPeriodicBoxVectors(*st.getPeriodicBoxVectors()); co.setPositions(st.getPositions())
             so = co.getState(getEnergy=True, getForces=True)
             fa = np.array(st.getForces(asNumpy=True)._value); fb = np.array(so.getForces(asNumpy=True)._value)
-            worst_e = max(worst_e, abs(st.getPotentialEnergy()._value - so.getPotentialEnergy()._value))
-            worst_f = max(worst_f, float(np.sqrt(np.mean(np.sum((fa - fb) ** 2, axis=1)) / np.mean(np.sum(fb ** 2, axis=1)))))
+            worst_e = fmax(worst_e, abs(st.getPotentialEnergy()._value - so.getPotentialEnergy()._value))
+            worst_f = fmax(worst_f, float(np.sqrt(np.mean(np.sum((fa - fb) ** 2, axis=1)) / np.mean(np.sum(fb ** 2, axis=1)))))
         t0 = time.time()
         integ.step(12500)   # 50 ps
         st = c.getState(getEnergy=True)
         e, ke = st.getPotentialEnergy()._value, st.getKineticEnergy()._value
         ndf = 3 * nat.getNumParticles() - nat.getNumConstraints()
         temp = 2 * ke / (ndf * 0.0083144626)
-        check(f"dyn state {s}", worst_f < 1e-4 and math.isfinite(e) and 280 < temp < 316,
+        check(f"dyn state {s}", worst_f < TOL["dyn"]["force"] and math.isfinite(e) and TOL["dyn"]["temperature_low"] < temp < TOL["dyn"]["temperature_high"],
               f"2000 steps vs OpenMM soft-core path: worst |dE| {worst_e:.4f} kJ/mol, force rel RMS {worst_f:.2e}; then 50 ps: "
               f"E {e:.1f} kJ/mol, T {temp:.1f} K ({time.time() - t0:.1f} s)")
         del c, co
 
 # --------------------------------------------------------------------------------------------------------------- serial
 if "serial" in PARTS:
+    CUR[0] = "serial"
     nat = accel(system0, True)
     xml = mm.XmlSerializer.serialize(nat)
     back = mm.XmlSerializer.deserialize(xml)
@@ -305,10 +332,11 @@ if "serial" in PARTS:
         c.setPeriodicBoxVectors(*state0.getPeriodicBoxVectors()); c.setPositions(state0.getPositions()); set_state(c, 4)
         es.append(c.getState(getEnergy=True).getPotentialEnergy()._value)
         del c
-    check("serial round trip", same and abs(es[0] - es[1]) <= 1e-7 * abs(es[0]), f"parameters equal {same}, energies {es[0]:.4f} / {es[1]:.4f}; XML {len(xml) / 1e6:.1f} MB")
+    check("serial round trip", same and abs(es[0] - es[1]) <= TOL["serial"]["energy"] * abs(es[0]), f"parameters equal {same}, energies {es[0]:.4f} / {es[1]:.4f}; XML {len(xml) / 1e6:.1f} MB")
 
 # -------------------------------------------------------------------------------------------------------------- offsets
 if "offsets" in PARTS:
+    CUR[0] = "offsets"
     import random
     nat = accel(system0, True)
     cs = {}
@@ -331,12 +359,16 @@ if "offsets" in PARTS:
             st = c.getState(getEnergy=True, getForces=True)
             res.append((st.getPotentialEnergy()._value, np.array(st.getForces(asNumpy=True)._value)))
         (e1, f1), (e0, f0) = res
-        worst_e = max(worst_e, abs(e1 - e0) / abs(e0))
-        worst_f = max(worst_f, float(np.sqrt(np.mean(np.sum((f1 - f0) ** 2, axis=1)) / np.mean(np.sum(f0 ** 2, axis=1)))))
+        worst_e = fmax(worst_e, abs(e1 - e0) / abs(e0))
+        worst_f = fmax(worst_f, float(np.sqrt(np.mean(np.sum((f1 - f0) ** 2, axis=1)) / np.mean(np.sum(f0 ** 2, axis=1)))))
     # two Contexts differ by the CUDA kernels' run-to-run summation noise (float atomics; ~2e-8 relative on this System)
-    check("offsets device vs host", worst_e < 1e-7 and worst_f < 1e-6,
+    check("offsets device vs host", worst_e < TOL["offsets"]["energy"] and worst_f < TOL["offsets"]["force"],
           f"{len(order)} state changes: worst rel |dE| {worst_e:.2e}, force rel RMS {worst_f:.2e}")
     del cs
 
+for p_ in sorted(PARTS):
+    if COUNTS[p_] <= 0:
+        FAILS.append(f"{p_}: no checks executed")
+        print(f"FAIL {p_}: no checks executed", flush=True)
 print("FAILED: " + ", ".join(FAILS) if FAILS else "ALL PASSED", flush=True)
 sys.exit(1 if FAILS else 0)

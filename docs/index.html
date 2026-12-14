@@ -73,7 +73,7 @@
 <span class="code-prompt" aria-hidden="true" data-prompt="$"></span><span class="code-command">cd</span> openvroomm/examples
 <span class="code-prompt" aria-hidden="true" data-prompt="$"></span><span class="code-command">python</span> simulate_gpcr.py
 <span class="code-prompt" aria-hidden="true" data-prompt="$"></span><span class="code-command">python</span> simulate_gpcr.py <span class="code-option">--stock</span></code></pre>
-        <p>Each run takes 10,000 steps (40 ps), reports ns/day and writes <code>gpcr.dcd</code>; <code>--stock</code> runs the same simulation in stock OpenMM. The first accelerated run spends a minute or two choosing the pair-list settings (cached afterwards).</p>
+        <p>Each run takes 10,000 steps (40 ps), reports ns/day and writes <code>gpcr.dcd</code> (<code>gpcr_stock.dcd</code> with <code>--stock</code>); <code>--stock</code> runs the same simulation in stock OpenMM. The first accelerated run spends a minute or two choosing the pair-list settings (cached afterwards).</p>
         <details>
           <summary>View <code>simulate_pdb.py</code></summary>
           <pre><code><span class="code-comment"># Adapted from OpenMM 8.6.1's examples/python-examples/simulatePdb.py (MIT, see OPENMM_LICENSE.txt).</span>

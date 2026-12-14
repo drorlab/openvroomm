@@ -22,6 +22,7 @@ void CudaCalcVroommNonbondedForceKernel::setupGroupLists(const OpenMM::System& s
     if (cu.getNumContexts() > 1) return;
     double minPad = 1e30;
     bool any = false;
+    int mask = 0;
     for (int f = 0; f < system.getNumForces(); f++) {
         const OpenMM::Force& F = system.getForce(f);
         if (&F == (const OpenMM::Force*) &force) continue;
@@ -31,6 +32,7 @@ void CudaCalcVroommNonbondedForceKernel::setupGroupLists(const OpenMM::System& s
             const double c = cn->getCutoffDistance();
             minPad = min(minPad, cu.getNonbondedUtilities().padCutoff(c) - c);
             any = true;
+            mask |= 1 << cn->getForceGroup();
             continue;
         }
         // anything that might register with NonbondedUtilities (NonbondedForce, GB, AMOEBA, ...): leave it to OpenMM
@@ -50,6 +52,7 @@ void CudaCalcVroommNonbondedForceKernel::setupGroupLists(const OpenMM::System& s
     groupHalfPad2 = (float) (0.25 * minPad * minPad);
     dGroupRef = devAlloc<float4>(cu.getPaddedNumAtoms());
     groupLists = true;
+    groupMask = mask;   // a query that skips these groups must not clear the rebuild flag or refresh the references
     cu.addPreComputation(new GroupListFlag(*this));
     cu.addReorderListener(new ReorderFlag(&groupForceRebuild));
 }
@@ -88,16 +91,36 @@ void CudaCalcVroommNonbondedForceKernel::initAlchemical(const VroommNonbondedFor
                                           + "; " + to_string(n) + " particles)");
     };
     vector<int> slotOf(n, -1);
-    for (int s = 0; s < nS; s++) { checkIndex(S[s], "the alchemical group"); slotOf[S[s]] = s; }
+    for (int s = 0; s < nS; s++) {
+        checkIndex(S[s], "the alchemical group");
+        if (slotOf[S[s]] >= 0)   // a repeated member would leave its first slot uninitialized on the device
+            throw OpenMM::OpenMMException("VroommNonbondedForce: the alchemical group lists particle " + to_string(S[s]) + " more than once");
+        slotOf[S[s]] = s;
+    }
+    // the environment: unique, disjoint from the group (the setters check this too, but the particle count may have changed)
+    auto markEnvironment = [&](vector<unsigned char>& inT, const char* what) {
+        for (int j : force.getSoftcoreEnvironment()) {
+            checkIndex(j, what);
+            if (inT[j]) throw OpenMM::OpenMMException(string("VroommNonbondedForce: ") + what + " lists particle " + to_string(j) + " more than once");
+            if (slotOf[j] >= 0) throw OpenMM::OpenMMException(string("VroommNonbondedForce: ") + what + " overlaps the alchemical group");
+            inT[j] = 1;
+        }
+    };
+    auto checkTypes = [&](const vector<int>& t, int nt, const char* what) {
+        if ((int) t.size() != n) throw OpenMM::OpenMMException(string("VroommNonbondedForce: the ") + what + " types must have one entry per particle");
+        for (int v : t) if (v < 0 || v >= nt) throw OpenMM::OpenMMException(string("VroommNonbondedForce: ") + what + " type out of range");
+    };
     dSlotOf = devAlloc<int>(n); dAPos = devAlloc<float4>(nS); dAInt = devAlloc<int>(nS); dSoftLam = devAlloc<float>(4);
     CKC(cudaMemcpy(dSlotOf, slotOf.data(), sizeof(int) * n, cudaMemcpyHostToDevice));
     auto swInv = [&](double rs) { return cutoff > rs ? (float) (1.0 / (cutoff - rs)) : 0.f; };
     if (alchSoft) {
         ntS = force.getSoftcoreNumTypes();
         const vector<int>& t = force.getSoftcoreTypes();
-        if ((int) t.size() != n) throw OpenMM::OpenMMException("VroommNonbondedForce: the soft-core types must have one entry per particle");
+        checkTypes(t, ntS, "soft-core");
+        if (force.getSoftcoreSigma6().size() != (size_t) ntS * ntS || force.getSoftcoreEpsilon().size() != (size_t) ntS * ntS)
+            throw OpenMM::OpenMMException("VroommNonbondedForce: the soft-core tables must have numTypes^2 entries");
         vector<unsigned char> inT(n, 0), exFlag(n, 0);
-        for (int j : force.getSoftcoreEnvironment()) { checkIndex(j, "the soft-core environment"); inT[j] = 1; }
+        markEnvironment(inT, "the soft-core environment");
         vector<float2> tab(ntS * ntS);
         for (int k = 0; k < ntS * ntS; k++) {
             const double s6 = force.getSoftcoreSigma6()[k], eps = force.getSoftcoreEpsilon()[k];
@@ -139,8 +162,14 @@ void CudaCalcVroommNonbondedForceKernel::initAlchemical(const VroommNonbondedFor
         if ((size_t) nS * sizeof(float4) + sizeof(float) * (size_t) ((3 * nS + 3) & ~3) + sizeof(float4) * (size_t) ntS > SHARED_MEM_LIMIT)
             throw OpenMM::OpenMMException("VroommNonbondedForce: too many hybrid soft-core types for the group size");
         const vector<int>& t = force.getHybridTypes();
+        // the type vector is as long as the particle count was when it was set: re-checked here, particles may have been added since
+        checkTypes(t, ntS, "hybrid soft-core");
+        if (force.getHybridSigmaA().size() != (size_t) ntS || force.getHybridEpsilonA().size() != (size_t) ntS ||
+            force.getHybridSigmaB().size() != (size_t) ntS || force.getHybridEpsilonB().size() != (size_t) ntS ||
+            force.getHybridFlags().size() != (size_t) ntS)
+            throw OpenMM::OpenMMException("VroommNonbondedForce: the hybrid soft-core tables must have one entry per type");
         vector<unsigned char> inT(n, 0), exFlag(n, 0);
-        for (int j : force.getSoftcoreEnvironment()) { checkIndex(j, "the hybrid soft-core environment"); inT[j] = 1; }
+        markEnvironment(inT, "the hybrid soft-core environment");
         vector<float4> tab(ntS);
         for (int k = 0; k < ntS; k++)
             tab[k] = make_float4((float) force.getHybridSigmaA()[k], (float) sqrt(force.getHybridEpsilonA()[k]),
@@ -182,8 +211,9 @@ void CudaCalcVroommNonbondedForceKernel::initAlchemical(const VroommNonbondedFor
     }
     if (alchIntra) {
         ntI = force.getIntraNumTypes();
-        if ((int) force.getIntraTypes().size() != n)
-            throw OpenMM::OpenMMException("VroommNonbondedForce: the intramolecular LJ types must have one entry per particle");
+        checkTypes(force.getIntraTypes(), ntI, "intramolecular LJ");
+        if (force.getIntraA().size() != (size_t) ntI * ntI || force.getIntraB().size() != (size_t) ntI * ntI)
+            throw OpenMM::OpenMMException("VroommNonbondedForce: the intramolecular LJ tables must have numTypes^2 entries");
         vector<int> iType(nS);
         for (int s = 0; s < nS; s++) iType[s] = force.getIntraTypes()[S[s]];
         vector<float2> ab(ntI * ntI);
@@ -223,34 +253,47 @@ bool CudaCalcVroommNonbondedForceKernel::setChargeOffsetTables(const VroommNonbo
         int p, e; double sc; force.getExceptionParameterOffset(k, p, e, sc);
         byExc[e].emplace_back(p, sc);
     }
-    vector<int> index;
-    offStart.assign(1, 0); offParam.clear(); offScale.clear(); offBase.clear();
-    restSumQ = restSumQ2 = 0;
+    // everything is built in locals and allocated before anything is replaced: a failure (e.g. out of memory) leaves the
+    // previous tables, and the host sums that go with them, untouched
+    vector<int> index, nOffStart(1, 0), nOffParam;
+    vector<double> nOffScale, nOffBase;
+    double nRestSumQ = 0, nRestSumQ2 = 0;
     for (int i = 0; i < force.getNumParticles(); i++) {
         double q; int t; force.getParticleParameters(i, q, t);
-        if (!byAtom.count(i)) { restSumQ += q; restSumQ2 += q * q; }
+        if (!byAtom.count(i)) { nRestSumQ += q; nRestSumQ2 += q * q; }
     }
     auto add = [&](int idx, double base, const vector<pair<int, double>>& offs) {
-        index.push_back(idx); offBase.push_back(base);
-        for (auto& o : offs) { offParam.push_back(o.first); offScale.push_back(o.second); }
-        offStart.push_back((int) offParam.size());
+        index.push_back(idx); nOffBase.push_back(base);
+        for (auto& o : offs) { nOffParam.push_back(o.first); nOffScale.push_back(o.second); }
+        nOffStart.push_back((int) nOffParam.size());
     };
     for (auto& a : byAtom) { double q; int t; force.getParticleParameters(a.first, q, t); add(a.first, q, a.second); }
     for (auto& e : byExc) add(e.first, force.getExceptionChargeProd(e.first), e.second);
-    nOffA = (int) byAtom.size(); nOffE = (int) byExc.size();
+    const int newA = (int) byAtom.size(), newE = (int) byExc.size(), nTot = newA + newE;
+    int *nIndex = nullptr, *nStart = nullptr, *nParam = nullptr;
+    double *nScale = nullptr, *nBase = nullptr;
+    try {
+        nIndex = devAlloc<int>(nTot); nStart = devAlloc<int>(nTot + 1); nParam = devAlloc<int>(nOffParam.size());
+        nScale = devAlloc<double>(nOffScale.size()); nBase = devAlloc<double>(nTot);
+        if (nTot) {
+            CKC(cudaMemcpy(nIndex, index.data(), sizeof(int) * nTot, cudaMemcpyHostToDevice));
+            CKC(cudaMemcpy(nStart, nOffStart.data(), sizeof(int) * (nTot + 1), cudaMemcpyHostToDevice));
+            CKC(cudaMemcpy(nBase, nOffBase.data(), sizeof(double) * nTot, cudaMemcpyHostToDevice));
+        }
+        if (!nOffParam.empty()) {
+            CKC(cudaMemcpy(nParam, nOffParam.data(), sizeof(int) * nOffParam.size(), cudaMemcpyHostToDevice));
+            CKC(cudaMemcpy(nScale, nOffScale.data(), sizeof(double) * nOffScale.size(), cudaMemcpyHostToDevice));
+        }
+    }
+    catch (...) {
+        for (void* p : {(void*) nIndex, (void*) nStart, (void*) nParam, (void*) nScale, (void*) nBase}) if (p) cudaFree(p);
+        throw;
+    }
+    // success: swap
     for (void* p : {(void*) dOffIndex, (void*) dOffStart, (void*) dOffParam, (void*) dOffScale, (void*) dOffBase}) if (p) cudaFree(p);
-    const int nTot = nOffA + nOffE;
-    dOffIndex = devAlloc<int>(nTot); dOffStart = devAlloc<int>(nTot + 1); dOffParam = devAlloc<int>(offParam.size());
-    dOffScale = devAlloc<double>(offScale.size()); dOffBase = devAlloc<double>(nTot);
-    if (nTot) {
-        CKC(cudaMemcpy(dOffIndex, index.data(), sizeof(int) * nTot, cudaMemcpyHostToDevice));
-        CKC(cudaMemcpy(dOffStart, offStart.data(), sizeof(int) * (nTot + 1), cudaMemcpyHostToDevice));
-        CKC(cudaMemcpy(dOffBase, offBase.data(), sizeof(double) * nTot, cudaMemcpyHostToDevice));
-    }
-    if (!offParam.empty()) {
-        CKC(cudaMemcpy(dOffParam, offParam.data(), sizeof(int) * offParam.size(), cudaMemcpyHostToDevice));
-        CKC(cudaMemcpy(dOffScale, offScale.data(), sizeof(double) * offScale.size(), cudaMemcpyHostToDevice));
-    }
+    dOffIndex = nIndex; dOffStart = nStart; dOffParam = nParam; dOffScale = nScale; dOffBase = nBase;
+    offStart.swap(nOffStart); offParam.swap(nOffParam); offScale.swap(nOffScale); offBase.swap(nOffBase);
+    restSumQ = nRestSumQ; restSumQ2 = nRestSumQ2; nOffA = newA; nOffE = newE;
     return true;
 }
 

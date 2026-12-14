@@ -43,7 +43,22 @@ plus FastLMI's integrator), after `check` has reported what it will do.
      at any cutoff): the outer list is rebuilt and the inner list pruned on step intervals chosen by
      `listbuffer.choose()` (GROMACS's Verlet-buffer criterion, tolerance 0.005 kJ/mol/ps per atom), with no
      displacement trigger. Evaluations without an integrator step in between (minimization, `getState`) still
-     rebuild. `list_tolerance="strict"` (or `None`) keeps the guaranteed mode; the choice is cached in `~/.cache/openvroomm/pairlists`.
+     rebuild. Positions replaced from outside (`setPositions`, `setState`, `loadCheckpoint`) are caught without an OpenMM
+     patch: OpenMM calls `Integrator::stateChanged(State::Positions)`, which FastLMI's integrator counts
+     (`getPositionsVersion()`); `FastLMIProbe.cpp` (VroommNBCUDA links `libFastLMI.so`, so the `dynamic_cast` sees one
+     typeinfo) reads the counter, also summed over the members of a `CompoundIntegrator` whose members are all FastLMI, and a
+     changed count makes that evaluation take the strict displacement trigger. Under any other integrator the fixed-interval
+     lists instead run a jump detector fused into the per-step gather (an atom that moved more than the prune buffer since the
+     previous evaluation rebuilds on the device; about 10 us per step). `VROOMMNB_JUMP=0/1` forces it off/on.
+     The fixed lists' conditions (`setPairListConditions`: the hottest temperature and the step size they were chosen for;
+     `accelerate()` sets them, `list_temperature=` raises the temperature; 0 = unknown, serialized in the `PairList` node, absent
+     in older files) are compared on every evaluation with FastLMI's current temperature and step size (`fastlmiConditions`
+     in `FastLMIProbe.cpp`: the integrator, or a `CompoundIntegrator`'s current member; host reads only). Above them
+     (T by more than 1e-3, dt by more than 1e-6, relative) `outrun` makes that evaluation use the strict displacement trigger with the strict
+     inner buffer, like an unstepped one (same trigger graph; the rebuild is forced on each change of `outrun`), with a
+     one-time stderr warning; REMD's `setTemperature` and annealing therefore never miss pairs. Like the barostat's box switch
+     it needs no sync, but it is reversible.
+     `list_tolerance="strict"` (or `None`) keeps the guaranteed mode; the choice is cached in `~/.cache/openvroomm/pairlists`.
    - *Per-step search* (fused; strict lists at 1.1 nm and above, `enqueue`): the pair kernel itself walks the column stencil
      every step, keeping candidates in a per-warp ring.
    - Triclinic boxes use the same paths; candidates come from `triRanges`, which enumerates the lattice images of
@@ -55,11 +70,15 @@ plus FastLMI's integrator), after `check` has reported what it will do.
    tile, whose diagonal test counts each pair once. Template flags select energy, long-range kernel vs erfc,
    switch, list vs search and triclinic search at compile time. More than 64 LJ types use `pairKernelSub` (two
    8-atom sub-chunks per warp, LJ table from global memory, per-step search). The pair kernels never test
-   exclusions: excluded pairs within the cutoff get the normal terms, with each pair's LJ force/r and energy
-   capped (`LJ_FR_CAP`, `LJ_E_CAP`) so bonded neighbours stay finite in fp32.
+   exclusions: excluded pairs within the cutoff get the normal terms, with each pair's LJ force/r capped
+   at 1e5 kJ/mol/nm^2 (`kernels/terms.cuh` `ljCap`) so bonded neighbours stay finite in fp32. Inside the cap the energy
+   is the integral of the capped force from the type pair's cap point (r1^2, E(r1)), tabulated at initialization
+   (`vroommnb/internal/LJCap.h`), so the force stays its exact gradient; force-only kernels need only the clamp.
 4. **Exceptions** (`kernels/exceptions.cuh`). One thread per exception: it subtracts what the pair kernel added
    (`qq/r` and the same capped LJ) and adds the exception's own Coulomb `cp/r` and LJ, so the reciprocal-space
-   part `qq u_lr` (or `qq erf/r`) cancels exactly.
+   part `qq u_lr` (or `qq erf/r`) cancels exactly. Entries are independent: a pair listed twice is subtracted and
+   re-added twice (OpenMM's NonbondedForce refuses repeated pairs; here nothing merges or checks them), so list each
+   pair once, as the converters do.
 5. **Mesh** (`kernels/mesh.cuh`, host side `CudaVroommNBReciprocal.cu`), when the force has its own reciprocal
    space. It runs on a second, high-priority stream that forks from the main one once sorted positions exist (after the
    sort, or tl2's per-step gather): a parallel branch of the graph
@@ -89,7 +108,7 @@ Reference and CPU platforms, in double precision with plain single-threaded loop
 for OpenMM 8.6's GPU L-BFGS minimizer: when the forces overflow the GPU's fixed-point sums (~2e9 kJ/mol/nm),
 `CommonMinimizeKernel::evaluateCpu` re-evaluates the System on a CPU Context (platform "CPU", else "Reference"),
 which can only be created if every force has a kernel there. It also allows testing without a GPU
-(`test_reference.py`).
+(`tests/vroommnb/test_reference.py`).
 
 - The CUDA code is the definition: direct space over non-excluded pairs within the cutoff (cell grid over the
   brick-wrapped atoms, each pair image once; box at least two cutoffs wide), exceptions as `exceptions.cuh`
@@ -97,9 +116,10 @@ which can only be created if every force has a kernel there. It also allows test
   by several exceptions included), smooth PME with the force's grid, order, H table (linear interpolation) and
   influence function on the half spectrum with `buildInfluence`'s conventions (pocketfft, vendored in
   `third_party/`, for the FFTs), the self, background and dispersion energies; rectangular and triclinic boxes.
-- **The same per-pair LJ cap as CUDA.** The CUDA pair kernels cap each pair's LJ force/r and energy (`LJ_FR_CAP`,
-  `LJ_E_CAP`) so that excluded bonded pairs, which they compute and the exception kernel subtracts again, stay finite
-  in fp32. The CPU kernel skips excluded pairs, so it would not need the cap, but it applies it anyway: OpenMM 8.6's
+- **The same per-pair LJ cap as CUDA.** The CUDA pair kernels cap each pair's LJ force/r (`ljCap`, with the energy its
+  integral) so that excluded bonded pairs, which they compute and the exception kernel subtracts again, stay finite in
+  fp32. The CPU kernel skips excluded pairs, so it would not need the cap, but it applies it anyway (with the same cap
+  points, `vroommnb/internal/LJCap.h`): OpenMM 8.6's
   GPU minimizer evaluates some points of a line search on the GPU and others on a CPU Context (when the fixed-point
   forces overflow), and with an uncapped CPU kernel those were two different energy functions at clashes, so the line
   search stalled (an overstretched 1e10 kJ/mol/nm^2 bond: no progress; with the cap it converges).
@@ -116,6 +136,7 @@ which can only be created if every force has a kernel there. It also allows test
 | `vroommnb/openmmapi/` | `VroommNonbondedForce.h/.cpp` (the API, its limits `MAX_TYPES`, `MAX_POLY_TERMS`), `Kernels.h` (the kernel interface) |
 | `vroommnb/serialization/` | XmlSerializer proxy for VroommNonbondedForce |
 | `vroommnb/platforms/cuda/src/CudaVroommNBKernel.hpp` | the CUDA kernel class: buffers, settings, graph state |
+| `.../FastLMIProbe.cpp` | reads FastLMI's positions-replaced counter from the Context's integrator |
 | `.../CudaVroommNBKernel.cu` | pipeline map; initialize, setCharges, setupGrid (sort grid, stencil, list capacity), execute, enqueueTl2, enqueue, graphs |
 | `.../CudaVroommNBReciprocal.cu` | initReciprocal, setupReciprocal (influence function), executeReciprocal (the mesh sequence) |
 | `.../CudaVroommNBAlchemical.cu` | setupGroupLists, updateGroupListFlag, initAlchemical, setSoftcoreValues, enqueueAlchemical |
@@ -131,7 +152,8 @@ which can only be created if every force has a kernel there. It also allows test
 | `vroommnb/platforms/reference/src/` | `ReferenceVroommNBKernel.h/.cpp` (the Reference/CPU kernel), `ReferenceVroommNBKernelFactory.cpp` (registration), `third_party/pocketfft_hdronly.h` (+ license) |
 | `vroommnb/python/vroommnb.i` | SWIG interface |
 | `vroommnb/python/vroommnb/` | `__init__.py` (plugin loading, re-exports), `convert.py` (converters), `lj.py` (LJ force detection, `LJTables`), `alchemical.py` (soft-core / intramolecular LJ recognition), `ljfit.py` (12-6 fits, 1-4 folding, LJ long-range correction), `prolate.py` (the prolate splitting), `accelerate.py` (`check`, `accelerate`, `accelerate_simulation`), `limits.py` (constants mirroring the C++ side) |
-| `vroommnb/*.py` | tests and validation (`test_*.py`, `validate*.py`, `nve_test.py`, ...) and `tune.py` |
+| `tests/` | the test suite: `run.py` (tiered runner), `vroommnb/test_*.py`, `fastlmi/test_*.py`; see `tests/README.md` |
+| `vroommnb/*.py` | validation and benchmark scripts (`validate*.py`, `nve_test.py`, `npt_test.py`, `ensemble_test.py`, ...) and `tune.py` |
 
 Each kernel header with `__global__` functions is included by exactly one host `.cu` file, the one that launches
 them: the library is built without relocatable device code, so a kernel must be launched from its own translation
@@ -154,7 +176,9 @@ hydrogen clusters (systems needing CCMA are rejected at initialization).
 - **Mixed precision** uses native double where FP64 is fast and float-float (`fltflt.hpp`, from MatX) where it is
   slow (GeForce, Pascal); the choice is measured once per device.
 - Center-of-mass motion removal can run inside the integrator (`setComFrequency`), replacing a CMMotionRemover;
-  `accelerate()` removes the CMMotionRemover when it swaps in FastLMI's integrator.
+  `accelerate()` removes the CMMotionRemover when it swaps in FastLMI's integrator and removes the motion at its frequency
+  but at most every 100 steps (GROMACS's default `nstcomm`; `accelerate.COM_MIN_INTERVAL`), since every step costs
+  2-4% of MD for no physical difference under a thermostat.
 - Checkpoints store the seed and the device step counter.
 
 Files: `fastlmi/openmmapi/` (API), `fastlmi/serialization/` (XmlSerializer proxy), `fastlmi/platforms/cuda/src/`
@@ -174,17 +198,18 @@ Context is created, unless noted.
 | `VROOMMNB_SKIP_RIGID_WATER` | off | `=1`: `accelerate()`'s `skip_rigid_water` default on (drop exclusion corrections inside rigid waters; dynamics only) | user |
 | `VROOMMNB_SOFTCORE` | on | `=0`: leave soft-core and intramolecular LJ forces in OpenMM instead of absorbing them (converter) | user |
 | `VROOMMNB_HYBRID_SOFTCORE` | on | `=0`: leave OpenFE's hybrid-topology soft-core sterics force in OpenMM (converter) | user |
-| `VROOMMNB_OPENFE` | off | `=1`: `vroommnb-openfe.pth` enables `vroommnb.openfe` (OpenFE RBFE on openvroomm) in every Python started in the env | user |
+| `VROOMMNB_OPENFE` | off | `=1`: `vroommnb-openfe.pth` enables `vroommnb.openfe` (OpenFE RBFE on openvroomm) in every Python started in the env; the hook's options and state are per process, so run one accelerated OpenFE run per process at a time | user |
 | `VROOMMNB_COLUMN_WIDTH` | cutoff if <= 0.8 nm, else 0.6 | sort column width (nm); overrides `setColumnWidth` | user (tuning) |
 | `VROOMMNB_SPLIT` | from the SM count (~50 warps per SM), 1-3 | warps per 16-atom chunk in the pair kernels | user (tuning) |
 | `VROOMMNB_PME_SLAB` | 3.0 | z extent of a mesh tile (nm) | user (tuning) |
-| `VROOMMNB_PME_OVERLAP` | 1 | `=0`: mesh on the main stream instead of a parallel branch | user (tuning) |
+| `VROOMMNB_PME_OVERLAP` | 1 | `=0`: mesh on the main stream instead of a parallel branch. `=1` (default): the mesh runs beside the pair kernel, also inside captured CUDA graphs. `=2`: beside it only in eager launches, about 4% slower MD: use it (or MPS) when many processes share one GPU by time-slicing, where cuFFT on a parallel graph branch can hit an intermittent illegal memory access (a driver/cuFFT interaction, never seen under MPS) | user (tuning) |
 | `VROOMMNB_TILE_CAP` | 2.0 | tl2 list capacity as a multiple of the estimated candidates; raise it on a tile-list overflow error | user |
 | `VROOMMNB_GRAPH` | 1 | `=0`: launch kernels one by one, no CUDA graphs | developer |
 | `VROOMMNB_ALGO` | `tl2` below 1.1 nm, else `fused` | pair algorithm: `tl2` (two-level tile lists) or `fused` (per-step search) | developer |
 | `VROOMMNB_SUBCHUNK` | on above 64 LJ types | `=1`: always pairKernelSub (per-step search); `=0`: never (more than 64 types then fail) | developer |
 | `VROOMMNB_SKIN` | 0.3 | tl2 outer-list skin (nm) | developer |
 | `VROOMMNB_PRUNE_SKIN` | 0.1 | tl2 inner-list skin (nm) | developer |
+| `VROOMMNB_JUMP` | by integrator | fixed-interval lists: `1` always run the jump detector, `0` never (default: only without FastLMI) | experimental |
 | `VROOMMNB_TL2_SAFE` | 1 | `=0`: refresh lists at fixed intervals instead of on the displacement trigger; can miss pairs | experimental |
 | `VROOMMNB_NLIST_EVERY` | 20 | outer-list rebuild interval (steps), only with `VROOMMNB_TL2_SAFE=0` | experimental |
 | `VROOMMNB_PRUNE_EVERY` | 5 | inner-list prune interval (steps), only with `VROOMMNB_TL2_SAFE=0` | experimental |

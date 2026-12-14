@@ -1,0 +1,7 @@
+# Test-only dependencies (the ensemble test of the all tier).  Install with --no-deps so pip never replaces the
+# openmm that ships with OpenVrooMM by PyPI's:   pip install --no-deps -r tests/requirements.txt
+physical_validation==1.0.5
+pymbar>=4,<5
+scipy
+matplotlib
+numexpr

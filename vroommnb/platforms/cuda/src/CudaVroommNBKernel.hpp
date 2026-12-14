@@ -53,11 +53,12 @@ private:
     int4* dLInfo = nullptr;
     int* dAlchCtl = nullptr;
     void setupGrid(const double box[9]);
+    void growTileLists();
     void freeGrid();
     void initReciprocal(const VroommNonbondedForce& force);
     void setupReciprocal(const double box[9]);
     double executeReciprocal(bool includeEnergy, cudaStream_t stream);
-    static constexpr int TL2_REBUILD = 1, TL2_STEP = 2, TL2_PRUNE = 4;   // enqueueTl2's phases
+    static constexpr int TL2_REBUILD = 1, TL2_STEP = 2, TL2_PRUNE = 4, TL2_JUMP = 8;   // enqueueTl2's phases
     double enqueueTl2(const void* params, cudaStream_t stream, const float4* posq, const int* atomIndex,
                       unsigned long long* forceBuf, bool includeEnergy, int phases);
     double enqueue(const void* params, cudaStream_t stream, const float4* posq, const int* atomIndex,
@@ -76,13 +77,26 @@ private:
     bool subChunks = false;
     bool tl2Algo = false, tl2Safe = true, listForceRebuild = true;
     int listEvery = 20, pruneEvery = 5;
-    double listSkin = 0.3, pruneSkin = 0.1, tileCapScale = 2.0;   // best guaranteed-mode skins measured (MD, L4)
+    double listSkin = 0.3, pruneSkin = 0.1, tileCapScale = 2.0, tileEst = 0;   // best guaranteed-mode skins measured (MD, L4)
+    static constexpr double STRICT_PRUNE_SKIN = 0.1;   // the strict lists' inner buffer
+    double fixedPruneSkin = 0.1;   // the force's own inner buffer (pruneSkin may hold STRICT_PRUNE_SKIN for unstepped runs)
+    int jumpEnv = -1; double jumpFrac = 1.0;   // VROOMMNB_JUMP: -1 jump detector only without FastLMI, 0 never, 1 always; threshold = jumpFrac * prune buffer
+    double setupTemperature = 0, setupStepSize = 0;   // the conditions the fixed lists were chosen for (0: unknown, no check)
+    bool outrun = false, outrunWarned = false;        // FastLMI is hotter / steps longer than that: strict-trigger lists until it is not
+    int unsteppedRun = 0;          // evaluations in a row without a step since the previous one
+    long long settleUntil = -1;        // after replaced positions: evaluations before this step count use the strict trigger (the new state may be far from thermal)
+    long long positionsVersion = -1;   // FastLMI's positions counter at the previous evaluation (-1: not counted)
     long long listBuiltStep = -1, prunedStep = -1, tl2CheckedStep = -1, lastEvalStep = -1;
     int tileCap = 0, *dOuterList = nullptr, *dOuterCnt = nullptr, *dInnerList = nullptr, *dInnerCnt = nullptr, *dListOverflow = nullptr;
     float4 *dOff = nullptr, *dCPos = nullptr;            // per-atom image offsets of the frozen order; current positions in it
     float4 *dRefP = nullptr, *dRefB = nullptr, *dPart = nullptr;   // positions at the last prune / rebuild; trigger partials
+    // spill buffer of the in-graph rebuilds (tilelists.cuh SpillBuf; tiles counted in dCtl[8]); its overflow raises a host-mapped flag
+    static constexpr double SPILL_FRAC = 0.15;   // of the lists' total capacity
+    int2* dSpillHdr = nullptr; int* dSpillEnt = nullptr; int spillCap = 0, spillBlocks = 0;
+    int* hSpillFlag = nullptr; int* dSpillFlag = nullptr;
+    void allocSpill();
     int* dCtl = nullptr;                                 // trigger flags and counts (see tl2Gather)
-    const void* graphKeyTl2[4][5] = {{nullptr}};   // [energy + 2 * trigger graph of a fixed-interval force]
+    const void* graphKeyTl2[8][5] = {{nullptr}};   // [energy + 2 * trigger graph of a fixed-interval force]
     const float4* pmePos = nullptr;   // positions the PME tiles read (sorted; tl2: the current ones in the frozen order)
     struct ReorderFlag : public OpenMM::ComputeContext::ReorderListener {
         bool* flag;
@@ -97,9 +111,10 @@ private:
     struct GroupListFlag : public OpenMM::ComputeContext::ForcePreComputation {
         CudaCalcVroommNonbondedForceKernel& k;
         explicit GroupListFlag(CudaCalcVroommNonbondedForceKernel& k) : k(k) {}
-        void computeForceAndEnergy(bool, bool, int) override { k.updateGroupListFlag(); }
+        void computeForceAndEnergy(bool, bool, int groups) override { if (groups & k.groupMask) k.updateGroupListFlag(); }
     };
     bool groupLists = false, groupForceRebuild = true;
+    int groupMask = 0;                    // force groups of the retained group-list forces: the flag and references move only when one is evaluated
     float groupHalfPad2 = 0.f;            // (half the group lists' padding)^2: rebuild when an atom moved farther
     float4* dGroupRef = nullptr;          // positions (per atom slot) at the last group-list rebuild
     double groupBox[9] = {};
@@ -111,6 +126,7 @@ private:
     double dispersionCoefficient = 0;
     int* dInvSorted = nullptr;
     int n = 0, nt = 0, ncx = 0, ncy = 0, nzb = 0, ncol = 0, maxChunks = 0;
+    int switchMode = 0;
     double cutoff = 0, switchDistance = 0, alpha = 0, columnWidth = 0, gridBox[9] = {};
     bool triclinic = false;
     std::vector<int> stencil;
@@ -121,6 +137,7 @@ private:
         *dRank = nullptr /* each atom's slot within its sort bin (binAtoms -> scatterAtoms) */, *dColChunks = nullptr, *dColChunkStart = nullptr, *dChunkCol = nullptr;
     float2* dAB = nullptr;
     float2* dAB12 = nullptr;   // (12 C12, 6 C6) for pairKernel2
+    float2* dLJCap = nullptr;  // per type pair: the LJ cap point (r1^2, E(r1)) (terms.cuh ljCap)
     float4 *dWrapped = nullptr, *dSPos = nullptr;
     int2* dChunk = nullptr;
     double* dEnergy = nullptr;
@@ -136,11 +153,17 @@ private:
     double u0 = 0, m2 = 0, dk = 0, sumQ = 0, sumQ2 = 0, energyOffset = 0, recipBox[9] = {};
     std::vector<double> tableH;
     bool plansMade = false, overlapPme = true;   // VROOMMNB_PME_OVERLAP=0: same stream as the pair kernel
+    // PME runs beside the pair kernel, also inside captured graphs (about 4% faster MD), unless VROOMMNB_PME_OVERLAP=2.
+    // Known issue: with cuFFT on a parallel graph branch followed by the force gather, 6 processes time-sliced on one GPU
+    // hit an illegal memory access in ~3% of 40 ps runs (cuFFT 11.2 and 11.3, driver 580); never under MPS (0/720),
+    // never without the parallel branch, cuFFT or the gather, with every index of our kernels checked in range: a
+    // driver/cuFFT interaction. Rare with one or two processes per GPU; =2 (or MPS) avoids it
+    bool inCapture = false, overlapInGraph = true;
     cudaStream_t pmeStream = nullptr, captureStream = nullptr;
     bool useGraphs = true;   // VROOMMNB_GRAPH=0: launch kernels one by one
-    cudaGraphExec_t graphExec[4] = {nullptr, nullptr, nullptr, nullptr};
+    cudaGraphExec_t graphExec[8] = {};
     const void* graphKey[2][3] = {};
-    double graphBox[4][9] = {};
+    double graphBox[8][9] = {};
     cudaEvent_t sortedEvent = nullptr, pmeDoneEvent = nullptr;
     // barostat steps (fused path): grid buffers sized with headroom so that small box changes keep them
     // (capKeys/capCol/capChunks), the influence function built on the GPU from cached B-spline moduli, and graphs

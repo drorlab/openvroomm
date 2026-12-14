@@ -15,21 +15,27 @@ import vroommnb
 import fastlmi
 
 
-def load(sysdir):
+COM_FREQ = 100   # center-of-mass motion removal every 100 steps in both runs (FastLMI's default comFrequency)
+
+
+def load(sysdir, com=False):
+    """The System without barostat; with com=True it carries a CMMotionRemover(COM_FREQ) (stock runs)."""
     system = mm.XmlSerializer.deserialize(open(os.path.join(sysdir, "system_hmr.xml")).read())
     state = mm.XmlSerializer.deserialize(open(os.path.join(sysdir, "equilibrated_state.xml")).read())
     for i in reversed(range(system.getNumForces())):
         if isinstance(system.getForce(i), (mm.MonteCarloMembraneBarostat, mm.MonteCarloBarostat, mm.CMMotionRemover)):
             system.removeForce(i)
+    if com:
+        system.addForce(mm.CMMotionRemover(COM_FREQ))
     return system, state
 
 
 def run(sysdir, label, ps, seed):
-    system, state = load(sysdir)
+    system, state = load(sysdir, com=(label != "prolate"))   # FastLMI removes the COM motion itself, stock needs the force
     box = [list(v) for v in state.getPeriodicBoxVectors().value_in_unit(unit.nanometer)]
     if label == "prolate":
         vroommnb.convert_charmm_prolate(system, box=box)
-        integ = fastlmi.LangevinMiddleIntegrator(310, 1, 0.0035, seed=seed)
+        integ = fastlmi.LangevinMiddleIntegrator(310, 1, 0.0035, comFrequency=COM_FREQ, seed=seed)
     else:
         integ = mm.LangevinMiddleIntegrator(310, 1, 0.0035); integ.setRandomNumberSeed(seed)
     integ.setConstraintTolerance(1e-6)
@@ -37,7 +43,7 @@ def run(sysdir, label, ps, seed):
     ctx.setPeriodicBoxVectors(*state.getPeriodicBoxVectors())
     ctx.setPositions(state.getPositions()); ctx.setVelocities(state.getVelocities())
     integ.step(int(100 / 0.0035))   # 100 ps
-    ndof = 3 * system.getNumParticles() - system.getNumConstraints()
+    ndof = 3 * system.getNumParticles() - system.getNumConstraints() - 3   # COM motion removed in both runs
     pe, T, pos = [], [], []
     for k in range(int(ps / 3.5)):
         integ.step(1000)

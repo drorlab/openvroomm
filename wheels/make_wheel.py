@@ -19,7 +19,7 @@ import sysconfig
 from tempfile import TemporaryDirectory
 
 NAME = "openvroomm"
-VERSION = os.environ.get("WHEEL_VERSION") or "1.2.0"   # WHEEL_VERSION: e.g. a release candidate for TestPyPI
+VERSION = os.environ.get("WHEEL_VERSION") or "1.2.1"   # WHEEL_VERSION: e.g. a release candidate for TestPyPI
 CUDA_DEPS = {
     "cuda_runtime": ("nvidia-cuda-runtime-cu12", "12.4.127"),
     "cuda_nvrtc": ("nvidia-cuda-nvrtc-cu12", "12.4.127"),

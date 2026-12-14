@@ -26,7 +26,9 @@ __device__ __forceinline__ float3 minImage(const SoftParams& S, float3 d) {
 // OpenMM's switch on [rs, rc]: e0 and fr0 = -(dE0/dr)/r in, switched values out
 __device__ __forceinline__ void applySwitch(float rs, float invSwW, float r2, float& e0, float& fr0) {
     if (invSwW <= 0.f) return;
-    const float r = sqrtf(r2), t = fmaxf(0.f, (r - rs) * invSwW);
+    const float r = sqrtf(r2);
+    if (r <= rs) return;   // below the switch: sw = 1, dsw = 0 (and no division by r at r = 0)
+    const float t = (r - rs) * invSwW;
     const float sw = 1.f + t * t * t * (-10.f + t * (15.f - 6.f * t));
     const float dsw = t * t * (-30.f + t * (60.f - 30.f * t)) * invSwW;
     fr0 = fr0 * sw - e0 * dsw / r;

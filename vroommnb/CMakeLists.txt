@@ -12,6 +12,10 @@ find_package(CUDAToolkit REQUIRED)
 find_library(OPENMM_LIBRARY OpenMM PATHS ${OPENMM_DIR}/lib NO_DEFAULT_PATH REQUIRED)
 find_library(OPENMM_CUDA_LIBRARY OpenMMCUDA PATHS ${OPENMM_DIR}/lib/plugins NO_DEFAULT_PATH REQUIRED)
 set(OPENMM_INCLUDES ${OPENMM_DIR}/include ${OPENMM_DIR}/include/openmm/cuda)
+# FastLMI (installed first, same prefix): VroommNBCUDA identifies its integrator, which counts replaced positions
+set(FASTLMI_DIR "${CMAKE_INSTALL_PREFIX}" CACHE PATH "FastLMI install prefix (default: CMAKE_INSTALL_PREFIX; also tries OPENMM_DIR)")
+find_library(FASTLMI_LIBRARY FastLMI PATHS ${FASTLMI_DIR}/lib ${OPENMM_DIR}/lib NO_DEFAULT_PATH REQUIRED)
+find_path(FASTLMI_INCLUDE_DIR fastlmi/LangevinMiddleIntegrator.h PATHS ${FASTLMI_DIR}/include ${OPENMM_DIR}/include NO_DEFAULT_PATH REQUIRED)
 
 add_library(VroommNB SHARED openmmapi/src/VroommNonbondedForce.cpp serialization/src/VroommNonbondedForceProxy.cpp
     serialization/src/VroommNBSerializationProxyRegistration.cpp)
@@ -21,10 +25,16 @@ target_link_libraries(VroommNB PUBLIC ${OPENMM_LIBRARY})
 set_target_properties(VroommNB PROPERTIES INSTALL_RPATH "\$ORIGIN")
 
 add_library(VroommNBCUDA SHARED platforms/cuda/src/CudaVroommNBKernel.cu platforms/cuda/src/CudaVroommNBReciprocal.cu
-            platforms/cuda/src/CudaVroommNBAlchemical.cu platforms/cuda/src/CudaVroommNBKernelFactory.cpp)
+            platforms/cuda/src/CudaVroommNBAlchemical.cu platforms/cuda/src/CudaVroommNBKernelFactory.cpp
+            platforms/cuda/src/FastLMIProbe.cpp)
 target_include_directories(VroommNBCUDA PRIVATE platforms/cuda/src)
+# FastLMI's prefix is usually OpenMM's (already on the path, after our own headers, which an older installed copy there must not
+# shadow: a directory listed here would move ahead of them); a separate FASTLMI_DIR is added at the end
+if(NOT FASTLMI_INCLUDE_DIR IN_LIST OPENMM_INCLUDES)
+    target_include_directories(VroommNBCUDA AFTER PRIVATE ${FASTLMI_INCLUDE_DIR})
+endif()
 target_compile_options(VroommNBCUDA PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo --extended-lambda -ftz=true -prec-div=false -prec-sqrt=false>)
-target_link_libraries(VroommNBCUDA PRIVATE VroommNB ${OPENMM_CUDA_LIBRARY} CUDA::cudart CUDA::cuda_driver CUDA::cufft)
+target_link_libraries(VroommNBCUDA PRIVATE VroommNB ${FASTLMI_LIBRARY} ${OPENMM_CUDA_LIBRARY} CUDA::cudart CUDA::cuda_driver CUDA::cufft)
 set_target_properties(VroommNBCUDA PROPERTIES INSTALL_RPATH "\$ORIGIN;\$ORIGIN/..")
 
 # Reference and CPU platforms (plain C++, double precision): testing without a GPU and OpenMM's minimizer fallback

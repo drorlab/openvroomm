@@ -481,6 +481,12 @@ static __device__ __forceinline__ ShakeBonds<Real, KEEP> shakeBonds(int4 atoms, 
     return b;
 }
 
+// Count of SHAKE clusters that used up their sweeps without meeting the tolerance,
+// [0] in the position solve, [1] in the velocity solve. A device global (one copy per
+// Context), bumped only on that rare path; the host reads and clears it every so
+// often (CudaIntegrateLangevinMiddleStepKernel::checkShakeConvergence), never per step.
+__device__ unsigned int g_nvShakeUnconverged[2];
+
 // Writes x, y, z back to a slot. The fourth component is read again through the
 // accessor rather than carried through the iteration (the per-cluster functions run
 // inside the fused kernel at a cap of 96 registers); it is the value loaded at the
@@ -531,6 +537,22 @@ static __device__ __forceinline__ void shakeClusterPositions(int4 atoms, float4 
             }
         }
     }
+    // The last sweep still corrected something: is any bond still outside tolerance?
+    if (corrected) {
+        bool bad = false;
+#pragma unroll
+        for (int k = 1; k < 4; k++) {
+            if (!b.present(k)) continue;
+            V3 rk; Real rk2;
+            b.bond(k, rk, rk2);
+            const V3 s = cvec::sub(d[0], d[k]);
+            const Real eps = (d2 - rk2) - 2.0f * cvec::dot(rk, s) - cvec::dot(s, s);
+            // A NaN residual counts as unconverged.
+            if (!(nvfabs(eps) / limit < 1.0f)) bad = true;
+        }
+        if (bad)
+            atomicAdd(&g_nvShakeUnconverged[0], 1u);
+    }
 #pragma unroll
     for (int k = 0; k < 4; k++)
         if (b.present(k)) shakeStore<Real>(acc, idx[k], k, d[k]);
@@ -571,6 +593,20 @@ static __device__ __forceinline__ void shakeClusterVelocities(int4 atoms, float4
             v[k] = cvec::sub(v[k], cvec::scale(dv, wp));
             if (nvfabs(delta) > tol) moving = true;
         }
+    }
+    // Sweeps ran out with a bond still moving: is any relative velocity left?
+    if (moving) {
+        bool bad = false;
+#pragma unroll
+        for (int k = 1; k < 4; k++) {
+            if (!b.present(k)) continue;
+            V3 rk; Real rk2;
+            b.bond(k, rk, rk2);
+            const Real delta = gain * cvec::dot(cvec::sub(v[0], v[k]), rk) / rk2;
+            if (!(nvfabs(delta) <= tol)) bad = true;
+        }
+        if (bad)
+            atomicAdd(&g_nvShakeUnconverged[1], 1u);
     }
 #pragma unroll
     for (int k = 0; k < 4; k++)

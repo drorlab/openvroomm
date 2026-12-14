@@ -60,10 +60,13 @@ static __device__ void nvPhilox4x32(unsigned int c0, unsigned int c1, unsigned i
     out[0] = c0; out[1] = c1; out[2] = c2; out[3] = c3;
 }
 
-// Three independent standard-normal deviates for one atom at a given step.
-static __device__ void nvGaussian3(unsigned int atom, unsigned int step, unsigned int seed, float g[3]) {
+// Three independent standard-normal deviates for one atom at a given step. The
+// 64-bit step is (stepHi << 32) | step; the high word is the third counter word,
+// so while it is zero (the first 2^32 steps) the stream is the old 32-bit one.
+static __device__ void nvGaussian3(unsigned int atom, unsigned int step, unsigned int stepHi,
+                                   unsigned int seed, float g[3]) {
     unsigned int r[4];
-    nvPhilox4x32(atom, step, 0u, 0u, seed, 0x1234567u, r);
+    nvPhilox4x32(atom, step, stepHi, 0u, seed, 0x1234567u, r);
     const float norm = 2.3283064365386963e-10f; // 1/2^32
     float u1 = ((float) r[0] + 0.5f)*norm;
     float u2 = ((float) r[1] + 0.5f)*norm;
@@ -232,6 +235,13 @@ static const double NV_BOLTZ = 0.00831446261815324;
 static const int NV_GRAPH_WARMUP = 25;
 
 // Fetch an OpenMM/our ComputeArray's device address as a raw void* for the launchers.
+// Throws if a CUDA call failed. Used on the per-step host calls (stream, event,
+// graph launch) so a failure stops the step before time and step count advance.
+static void nvCheck(cudaError_t error, const char* what) {
+    if (error != cudaSuccess)
+        throw OpenMM::OpenMMException(std::string("FastLMI: CUDA error in ") + what + ": " + cudaGetErrorString(error));
+}
+
 static inline void* dptr(OpenMM::CudaContext& cu, OpenMM::ArrayInterface& a) {
     return (void*) (uintptr_t) cu.unwrap(a).getDevicePointer();
 }
@@ -670,7 +680,7 @@ void CudaIntegrateLangevinMiddleStepKernel::launchFusedT(cudaStream_t stream, in
         settle_lanes::consts_kernel<Real><<<std::min((numSettle + 255) / 256, 1024), 256, 0, stream>>>(
             (settle_lanes::Consts<Real>*) dptr(cu, settleConsts), (int*) dptr(cu, settleConstsOk),
             c.velm, c.settleAtoms, c.settleParams, numSettle);
-        cudaStreamSynchronize(stream);
+        nvCheck(cudaStreamSynchronize(stream), "settle constants sync");
         vector<int> ok;
         settleConstsOk.download(ok);
         settleConstsState = ok[0] == 1 ? 2 : -1;
@@ -766,9 +776,14 @@ void CudaIntegrateLangevinMiddleStepKernel::initialize(const OpenMM::System& sys
     // One partial momentum per block of the centre-of-mass launches; there are never
     // more blocks than padded atoms.
     comMomentumPartials.initialize<OpenMM::mm_float4>(cc, std::max(1, cc.getPaddedNumAtoms()), "nvComMomentumPartials");
-    stepCount.initialize<unsigned int>(cc, 1, "nvStepCount");
-    vector<unsigned int> zero(1, 0u);
-    stepCount.upload(zero);
+    stepCount.initialize<unsigned int>(cc, 2, "nvStepCount");   // 64-bit counter {low, high}
+    {
+        // The noise stream starts where the integrator says (0 unless it was
+        // cloned from a running one; see getNoiseCounter()).
+        const unsigned long long start = integrator.getNoiseCounter();
+        vector<unsigned int> init = {(unsigned int) (start & 0xffffffffull), (unsigned int) (start >> 32)};
+        stepCount.upload(init);
+    }
     // The two Langevin coefficients (velocity decay, noise scale) in the velocity's
     // storage precision, and stage 2's uncorrected displacement, 32 bytes an atom in
     // mixed precision. The coefficients are computed by the first execute().
@@ -826,9 +841,9 @@ void CudaIntegrateLangevinMiddleStepKernel::initialize(const OpenMM::System& sys
     const bool graphsOn = nvCudaGraphEnabled();
     graphEnabled = graphsOn && (!useFused || fusedInGraph);
     if (graphEnabled) {
-        cudaStreamCreateWithFlags(&ownStream, cudaStreamNonBlocking);
-        cudaEventCreateWithFlags(&forceDoneEvent, cudaEventDisableTiming);
-        cudaEventCreateWithFlags(&graphDoneEvent, cudaEventDisableTiming);
+        nvCheck(cudaStreamCreateWithFlags(&ownStream, cudaStreamNonBlocking), "stream creation");
+        nvCheck(cudaEventCreateWithFlags(&forceDoneEvent, cudaEventDisableTiming), "event creation");
+        nvCheck(cudaEventCreateWithFlags(&graphDoneEvent, cudaEventDisableTiming), "event creation");
     }
     else if (!graphsOn) {
         fprintf(stderr, "FastLMI warning: LangevinMiddleIntegrator CUDA graph off "
@@ -844,9 +859,9 @@ void CudaIntegrateLangevinMiddleStepKernel::initialize(const OpenMM::System& sys
     // two event nodes would buy nothing.
     constraintOverlap = (numSettle > 0 && numShake > 0);
     if (constraintOverlap) {
-        cudaStreamCreateWithFlags(&shakeStream, cudaStreamNonBlocking);
-        cudaEventCreateWithFlags(&constraintFork, cudaEventDisableTiming);
-        cudaEventCreateWithFlags(&constraintJoin, cudaEventDisableTiming);
+        nvCheck(cudaStreamCreateWithFlags(&shakeStream, cudaStreamNonBlocking), "stream creation");
+        nvCheck(cudaEventCreateWithFlags(&constraintFork, cudaEventDisableTiming), "event creation");
+        nvCheck(cudaEventCreateWithFlags(&constraintJoin, cudaEventDisableTiming), "event creation");
     }
 }
 
@@ -909,8 +924,8 @@ void CudaIntegrateLangevinMiddleStepKernel::launchStepT(cudaStream_t stream, int
     if (constraintOverlap) {
         void* shakeIdx = dptr(cu, part2ShakeIdx);
         void* otherIdx = dptr(cu, part2OtherIdx);
-        cudaEventRecord(constraintFork, stream);
-        cudaStreamWaitEvent(shakeStream, constraintFork, 0);
+        nvCheck(cudaEventRecord(constraintFork, stream), "event record");
+        nvCheck(cudaStreamWaitEvent(shakeStream, constraintFork, 0), "stream wait");
 
         nvlmi_settle_velocities<Real>(stream, numSettle, posq, velm, sAtoms, posqCorr);
         nvlmi_part2<Real>(stream, numPart2Other, otherIdx, velm, posDelta, planned, coefficients, dt, stepNumber, seed);
@@ -920,8 +935,8 @@ void CudaIntegrateLangevinMiddleStepKernel::launchStepT(cudaStream_t stream, int
         nvlmi_part2<Real>(shakeStream, numPart2Shake, shakeIdx, velm, posDelta, planned, coefficients, dt, stepNumber, seed);
         nvlmi_shake_positions<Real>(shakeStream, numShake, tol, posq, posDelta, kAtoms, kParams, posqCorr);
 
-        cudaEventRecord(constraintJoin, shakeStream);
-        cudaStreamWaitEvent(stream, constraintJoin, 0);
+        nvCheck(cudaEventRecord(constraintJoin, shakeStream), "event record");
+        nvCheck(cudaStreamWaitEvent(stream, constraintJoin, 0), "stream wait");
     }
     else {
         if (numSettle)
@@ -1030,49 +1045,69 @@ void CudaIntegrateLangevinMiddleStepKernel::execute(OpenMM::ContextImpl& context
     //  - graph on: capture the full step once on our own capturable stream and
     //    replay it, fenced against s0 by events. The Philox noise is stateless
     //    (device step counter), so each replay advances it.
-    if (!graphEnabled) {
-        launchStep(s0, numAtoms, paddedNumAtoms, integrator);
-    }
-    else {
-        // Our stream waits until this step's forces (+ periodic CoM) finish on s0.
-        cudaEventRecord(forceDoneEvent, s0);
-        cudaStreamWaitEvent(ownStream, forceDoneEvent, 0);
-        if (graphCaptured) {
-            cudaGraphLaunch(graphExec, ownStream);
-        }
-        else if (graphWarmup < NV_GRAPH_WARMUP) {
-            graphWarmup++;
-            launchStep(ownStream, numAtoms, paddedNumAtoms, integrator);
-        }
-        else if (cudaStreamBeginCapture(ownStream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
-            // Should not happen on our own stream; degrade to eager if it ever does.
-            cudaGetLastError();
-            graphEnabled = false;
-            launchStep(ownStream, numAtoms, paddedNumAtoms, integrator);
+    // Any failure below throws before cc.setTime/setStepCount, so time and step
+    // count never advance past a step that was not launched. A throw during graph
+    // capture first ends the capture, or the stream would stay in capture mode.
+    bool capturing = false;
+    try {
+        if (!graphEnabled) {
+            launchStep(s0, numAtoms, paddedNumAtoms, integrator);
         }
         else {
-            launchStep(ownStream, numAtoms, paddedNumAtoms, integrator);
-            if (cudaStreamEndCapture(ownStream, &graph) != cudaSuccess ||
-                cudaGraphInstantiate(&graphExec, graph, 0) != cudaSuccess) {
-                // Capture failed; the ops were recorded (not executed), so run them.
-                // If endCapture produced a graph but instantiate failed, free it.
+            // Our stream waits until this step's forces (+ periodic CoM) finish on s0.
+            nvCheck(cudaEventRecord(forceDoneEvent, s0), "event record");
+            nvCheck(cudaStreamWaitEvent(ownStream, forceDoneEvent, 0), "stream wait");
+            if (graphCaptured) {
+                nvCheck(cudaGraphLaunch(graphExec, ownStream), "graph launch");
+            }
+            else if (graphWarmup < NV_GRAPH_WARMUP) {
+                graphWarmup++;
+                launchStep(ownStream, numAtoms, paddedNumAtoms, integrator);
+            }
+            else if (cudaStreamBeginCapture(ownStream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+                // Should not happen on our own stream; degrade to eager if it ever does.
                 cudaGetLastError();
                 graphEnabled = false;
-                if (graph != nullptr)
-                    cudaGraphDestroy(graph);
-                graph = nullptr;
-                graphExec = nullptr;
                 launchStep(ownStream, numAtoms, paddedNumAtoms, integrator);
             }
             else {
-                graphCaptured = true;
-                cudaGraphLaunch(graphExec, ownStream);
+                capturing = true;
+                launchStep(ownStream, numAtoms, paddedNumAtoms, integrator);
+                capturing = false;
+                if (cudaStreamEndCapture(ownStream, &graph) != cudaSuccess ||
+                    cudaGraphInstantiate(&graphExec, graph, 0) != cudaSuccess) {
+                    // Capture failed; the ops were recorded (not executed), so run them.
+                    // If endCapture produced a graph but instantiate failed, free it.
+                    cudaGetLastError();
+                    graphEnabled = false;
+                    if (graph != nullptr)
+                        cudaGraphDestroy(graph);
+                    graph = nullptr;
+                    graphExec = nullptr;
+                    launchStep(ownStream, numAtoms, paddedNumAtoms, integrator);
+                }
+                else {
+                    graphCaptured = true;
+                    nvCheck(cudaGraphLaunch(graphExec, ownStream), "graph launch");
+                }
             }
+            // s0 (this step's reorder download, KE readback, next step's forces) waits
+            // until our constrained posq/velm writes on ownStream are visible.
+            nvCheck(cudaEventRecord(graphDoneEvent, ownStream), "event record");
+            nvCheck(cudaStreamWaitEvent(s0, graphDoneEvent, 0), "stream wait");
         }
-        // s0 (this step's reorder download, KE readback, next step's forces) waits
-        // until our constrained posq/velm writes on ownStream are visible.
-        cudaEventRecord(graphDoneEvent, ownStream);
-        cudaStreamWaitEvent(s0, graphDoneEvent, 0);
+        // Kernel launch errors (bad configuration, resources) are reported here.
+        nvCheck(cudaGetLastError(), "step launch");
+    }
+    catch (...) {
+        if (capturing) {
+            cudaGraph_t discarded = nullptr;
+            cudaStreamEndCapture(ownStream, &discarded);
+            if (discarded != nullptr)
+                cudaGraphDestroy(discarded);
+            cudaGetLastError();
+        }
+        throw;
     }
 
     // Positions are final for this step, so re-derive the virtual sites from them.
@@ -1090,9 +1125,51 @@ void CudaIntegrateLangevinMiddleStepKernel::execute(OpenMM::ContextImpl& context
     cc.setTime(cc.getTime()+stepSize);
     cc.setStepCount(cc.getStepCount()+1);
     cc.reorderAtoms();
+    // Look at the SHAKE non-convergence counters now and then; never per step.
+    if (++executesSinceShakeCheck >= 4096)
+        checkShakeConvergence();
+}
+
+// Reads and clears the device counters of SHAKE clusters that ran out of sweeps
+// (ConstraintKernels.cuh). This synchronizes the stream, so it runs every few
+// thousand steps and on kinetic-energy reads, not per step. By default it prints a
+// warning (the first few times); FASTLMI_SHAKE_NONCONVERGENCE=error throws instead.
+void CudaIntegrateLangevinMiddleStepKernel::checkShakeConvergence() {
+    executesSinceShakeCheck = 0;
+    if (numShake == 0)
+        return;
+    OpenMM::ContextSelector selector(cc);
+    auto& cu = static_cast<OpenMM::CudaContext&>(cc);
+    nvCheck(cudaStreamSynchronize((cudaStream_t) cu.getCurrentStream()), "SHAKE convergence check");
+    unsigned int counts[2] = {0, 0};
+    nvCheck(cudaMemcpyFromSymbol(counts, FastLMI::g_nvShakeUnconverged, sizeof(counts)), "SHAKE convergence check");
+    if (counts[0] == 0 && counts[1] == 0)
+        return;
+    const unsigned int zeros[2] = {0, 0};
+    nvCheck(cudaMemcpyToSymbol(FastLMI::g_nvShakeUnconverged, zeros, sizeof(zeros)), "SHAKE convergence check");
+    shakeUnconvergedPositions += counts[0];
+    shakeUnconvergedVelocities += counts[1];
+    const std::string message = "FastLMI: SHAKE did not converge within 15 sweeps for " + to_string(counts[0]) +
+            " position and " + to_string(counts[1]) + " velocity cluster solve(s) since the last check (" +
+            to_string(shakeUnconvergedPositions) + " / " + to_string(shakeUnconvergedVelocities) +
+            " in total); the constraints are not satisfied to the tolerance. Check for a bad structure, "
+            "too large a time step, or too tight a constraint tolerance.";
+    const char* mode = getenv("FASTLMI_SHAKE_NONCONVERGENCE");
+    if (mode != nullptr && std::string(mode) == "error")
+        throw OpenMM::OpenMMException(message);
+    if (shakeWarnings++ < 5)
+        fprintf(stderr, "%s\n", message.c_str());
+}
+
+unsigned long long CudaIntegrateLangevinMiddleStepKernel::getStepCounter() const {
+    OpenMM::ContextSelector selector(cc);
+    vector<unsigned int> counter;
+    stepCount.download(counter);
+    return ((unsigned long long) counter[1] << 32) | counter[0];
 }
 
 double CudaIntegrateLangevinMiddleStepKernel::computeKineticEnergy(OpenMM::ContextImpl& context, const LangevinMiddleIntegrator& integrator) {
+    checkShakeConvergence();
     // Middle-scheme velocities are synchronized with positions -> no time shift.
     return cc.getIntegrationUtilities().computeKineticEnergy(0.0);
 }
@@ -1103,16 +1180,20 @@ void CudaIntegrateLangevinMiddleStepKernel::createCheckpoint(std::ostream& strea
     // current OpenMM stream. A blocking download observes the last complete step.
     vector<unsigned int> counter;
     stepCount.download(counter);
-    const uint32_t payload[] = {0x4e564c4dU, 1U, seed, counter[0]}; // NVLM, schema 1
+    // Schema 2 adds the high word of the 64-bit step counter; schema 1 (written by
+    // earlier versions, high word implicitly 0) is still read by loadCheckpoint.
+    const uint32_t payload[] = {0x4e564c4dU, 2U, seed, counter[0], counter[1]}; // NVLM, schema 2
     stream.write(reinterpret_cast<const char*>(payload), sizeof(payload));
     if (!stream)
         throw OpenMM::OpenMMException("NvLangevinMiddleIntegrator: failed to write checkpoint state");
 }
 
 void CudaIntegrateLangevinMiddleStepKernel::loadCheckpoint(std::istream& stream) {
-    uint32_t payload[4] = {};
-    stream.read(reinterpret_cast<char*>(payload), sizeof(payload));
-    if (!stream || payload[0] != 0x4e564c4dU || payload[1] != 1U || payload[2] == 0)
+    uint32_t payload[5] = {};
+    stream.read(reinterpret_cast<char*>(payload), 4 * sizeof(uint32_t));
+    if (stream && payload[0] == 0x4e564c4dU && payload[1] == 2U)
+        stream.read(reinterpret_cast<char*>(payload + 4), sizeof(uint32_t));   // schema 2: high word
+    if (!stream || payload[0] != 0x4e564c4dU || (payload[1] != 1U && payload[1] != 2U) || payload[2] == 0)
         throw OpenMM::OpenMMException("NvLangevinMiddleIntegrator: missing or unsupported checkpoint state");
     OpenMM::ContextSelector selector(cc);
     auto& cu = static_cast<OpenMM::CudaContext&>(cc);
@@ -1131,7 +1212,7 @@ void CudaIntegrateLangevinMiddleStepKernel::loadCheckpoint(std::istream& stream)
     graphCaptured = false;
     graphWarmup = 0;
     seed = payload[2];
-    stepCount.upload(vector<unsigned int>(1, payload[3]));
+    stepCount.upload(vector<unsigned int>{payload[3], payload[4]});
     prevConstraintTolerance = -1;
     // The integrator's settings may differ from the ones the coefficients were last
     // computed from: recompute them on the next execute().

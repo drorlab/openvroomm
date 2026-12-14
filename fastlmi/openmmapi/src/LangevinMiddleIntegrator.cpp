@@ -49,6 +49,11 @@ LangevinMiddleIntegrator* LangevinMiddleIntegrator::cast(OpenMM::Integrator& int
     return dynamic_cast<LangevinMiddleIntegrator*>(&integrator);
 }
 
+void LangevinMiddleIntegrator::stateChanged(OpenMM::State::DataType changed) {
+    if (changed & OpenMM::State::Positions)
+        positionsVersion++;
+}
+
 void LangevinMiddleIntegrator::setTemperature(double temp) {
     if (temp < 0)
         throw OpenMM::OpenMMException("Temperature cannot be negative");
@@ -68,9 +73,17 @@ void LangevinMiddleIntegrator::initialize(OpenMM::ContextImpl& contextRef) {
     owner = &contextRef.getOwner();
     kernel = context->getPlatform().createKernel(IntegrateLangevinMiddleStepKernel::Name(), contextRef);
     kernel.getAs<IntegrateLangevinMiddleStepKernel>().initialize(contextRef.getSystem(), *this);
+    kernelReady = true;
+}
+
+unsigned long long LangevinMiddleIntegrator::getNoiseCounter() const {
+    if (kernelReady)
+        return kernel.getAs<IntegrateLangevinMiddleStepKernel>().getStepCounter();
+    return noiseCounter;
 }
 
 void LangevinMiddleIntegrator::cleanup() {
+    kernelReady = false;
     kernel = OpenMM::Kernel();
 }
 

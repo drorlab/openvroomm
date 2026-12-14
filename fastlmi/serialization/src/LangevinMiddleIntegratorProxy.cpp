@@ -20,6 +20,11 @@ void LangevinMiddleIntegratorProxy::serialize(const void* object, SerializationN
     node.setDoubleProperty("temperature", integrator.getTemperature());
     node.setDoubleProperty("friction", integrator.getFriction());
     node.setIntProperty("randomSeed", integrator.getRandomNumberSeed());
+    // The noise stream position (absent in older files, read as 0). Only an explicit
+    // seed makes continuing the stream meaningful.
+    const unsigned long long counter = integrator.getNoiseCounter();
+    node.setIntProperty("noiseCounterLow", (int) (unsigned int) (counter & 0xffffffffull));
+    node.setIntProperty("noiseCounterHigh", (int) (unsigned int) (counter >> 32));
     node.setIntProperty("comFrequency", integrator.getComFrequency());
     node.setIntProperty("integrationForceGroups", integrator.getIntegrationForceGroups());
 }
@@ -31,6 +36,8 @@ void* LangevinMiddleIntegratorProxy::deserialize(const SerializationNode& node) 
         node.getDoubleProperty("friction"), node.getDoubleProperty("stepSize"), node.getIntProperty("comFrequency"));
     integrator->setConstraintTolerance(node.getDoubleProperty("constraintTolerance"));
     integrator->setRandomNumberSeed(node.getIntProperty("randomSeed"));
+    integrator->setNoiseCounter(((unsigned long long) (unsigned int) node.getIntProperty("noiseCounterHigh", 0) << 32) |
+                                (unsigned long long) (unsigned int) node.getIntProperty("noiseCounterLow", 0));
     integrator->setIntegrationForceGroups(node.getIntProperty("integrationForceGroups", 0xFFFFFFFF));
     return integrator;
 }

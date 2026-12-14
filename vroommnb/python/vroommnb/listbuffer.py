@@ -27,8 +27,13 @@ system's force RMS. 'drift' divides the absolute per-atom error by the list life
     est = listbuffer.estimate(stock_system, positions, temperature=310, dt=0.0035, prune_buffer=0.05, prune_every=5,
                               skin=0.2, rebuild_every=20)
     print(est)                      # energy / force errors of each list and the total
-    env = listbuffer.choose(stock_system, positions, temperature=310, dt=0.0035, tolerance=0.005)
+    env, est, passing = listbuffer.choose(stock_system, positions, temperature=310, dt=0.0035, tolerance=0.005)
     os.environ.update(env)          # before creating the Context
+
+The pair model is the one accelerate() converts to: the LJ type tables, cutoff and switch come from vroommnb.lj.lj_tables()
+(the converter's own reading of the System, whatever LJ form it has), the charges from the NonbondedForce (the largest
+|q| over a parameter-offset range, for alchemical charges) and the prolate splitting from the same c. Systems with
+virtual sites are refused (their motion is not ballistic); use strict lists there.
 """
 import math
 from collections import defaultdict
@@ -38,10 +43,11 @@ import numpy as np
 import openmm as mm
 from openmm import unit
 
+from .limits import lj_cap, lj_cap_point
+
 last_choice = None              # accelerate(list_tolerance=...)'s chosen settings and their Estimate
 KB = 0.00831446261815324        # kJ/mol/K
 KE = 138.935456                 # ONE_4PI_EPS0, kJ mol^-1 nm e^-2
-LJ_FR_CAP, LJ_E_CAP = 1e5, 1e3  # VroommNonbondedForce's per-pair LJ cap (kernels/terms.cuh)
 
 
 @dataclass
@@ -65,38 +71,94 @@ class Estimate:
         return f"inner list: {self.inner}\nouter list: {self.outer}\ntotal:      {self.total}"
 
 
+def _charge_bound(nb):
+    """Per-particle charge for the estimate: the NonbondedForce's, or with particle charge offsets the largest |q| over the
+    offsets' range (each driving parameter anywhere in [0, 1] or at its default, whichever is wider)."""
+    n = nb.getNumParticles()
+    q0 = np.array([nb.getParticleParameters(i)[0].value_in_unit(unit.elementary_charge) for i in range(n)])
+    if not nb.getNumParticleParameterOffsets():
+        return q0
+    default = {nb.getGlobalParameterName(p): nb.getGlobalParameterDefaultValue(p) for p in range(nb.getNumGlobalParameters())}
+    lo, hi = q0.copy(), q0.copy()
+    for k in range(nb.getNumParticleParameterOffsets()):
+        pname, i, cs = nb.getParticleParameterOffset(k)[:3]
+        a, b = min(0.0, default.get(pname, 0.0)), max(1.0, default.get(pname, 1.0))
+        lo[i] += min(cs * a, cs * b); hi[i] += max(cs * a, cs * b)
+    return np.where(np.abs(hi) >= np.abs(lo), hi, lo)
+
+
 def _pair_model(system):
-    """Per-atom LJ type tables and charges, the cutoff and switch, from a stock (unconverted) System: LJ either from
-    the NonbondedForce (AMBER layout) or from an acoef/bcoef CustomNonbondedForce (CHARMM / ForceField NBFIX layout)."""
-    nb = [f for f in system.getForces() if isinstance(f, mm.NonbondedForce)][0]
-    n = system.getNumParticles()
-    rc = nb.getCutoffDistance().value_in_unit(unit.nanometer)
-    q = np.array([nb.getParticleParameters(i)[0].value_in_unit(unit.elementary_charge) for i in range(n)])
-    table = None
-    for f in system.getForces():
-        if isinstance(f, mm.CustomNonbondedForce) and f.getNumInteractionGroups() == 0 and f.getNumTabulatedFunctions() >= 2:
-            tabs = {f.getTabulatedFunctionName(k): f.getTabulatedFunction(k) for k in range(f.getNumTabulatedFunctions())}
-            if {"acoef", "bcoef"} <= set(tabs):
-                table = f
-                break
-    if table is not None:
-        nt, _, A = tabs["acoef"].getFunctionParameters(); _, _, B = tabs["bcoef"].getFunctionParameters()
-        A = np.array(A).reshape(nt, nt); B = np.array(B).reshape(nt, nt)
-        if "(a/r6)^2" in table.getEnergyFunction().replace(" ", ""):   # CharmmPsfFile's form: E = (a/r^6)^2 - b/r^6
-            A = A * A
-        types = np.array([int(table.getParticleParameters(i)[0]) for i in range(n)])
-        rs = table.getSwitchingDistance().value_in_unit(unit.nanometer) if table.getUseSwitchingFunction() else rc
-    else:
-        sig = np.array([nb.getParticleParameters(i)[1].value_in_unit(unit.nanometer) for i in range(n)])
-        eps = np.array([nb.getParticleParameters(i)[2].value_in_unit(unit.kilojoule_per_mole) for i in range(n)])
-        keys = sorted(set(zip(np.round(sig, 6), np.round(eps, 8))))
-        index = {k: t for t, k in enumerate(keys)}
-        types = np.array([index[(round(s, 6), round(e, 8))] for s, e in zip(sig, eps)])
-        s = np.array([k[0] for k in keys]); e = np.array([k[1] for k in keys])
-        S = 0.5 * (s[:, None] + s[None, :]); E = np.sqrt(e[:, None] * e[None, :])
-        A = 4 * E * S ** 12; B = 4 * E * S ** 6
-        rs = nb.getSwitchingDistance().value_in_unit(unit.nanometer) if nb.getUseSwitchingFunction() else rc
-    return rc, rs, types, A, B, q
+    """Per-particle LJ types, the type tables, charges, cutoff and switch of the pair potential that accelerate() converts a
+    stock (unconverted) System to: vroommnb.lj.lj_tables() is the converter's own reading of the LJ (NonbondedForce
+    sigma/epsilon, an acoef/bcoef table, or any fitted 12-6 CustomNonbondedForce, with its interaction group)."""
+    from .lj import lj_tables
+    nbs = [f for f in system.getForces() if isinstance(f, mm.NonbondedForce)]
+    if len(nbs) != 1:
+        raise ValueError(f"expected exactly one NonbondedForce, found {len(nbs)}")
+    nb = nbs[0]
+    lj = lj_tables(system, nb)
+    nt = lj.num_types
+    A = np.array(lj.A, dtype=float).reshape(nt, nt); B = np.array(lj.B, dtype=float).reshape(nt, nt)
+    cap = lj_cap_point(A, B, lj.cutoff, lj.switch, bool(lj.switch_mode))   # the kernels' per-pair LJ cap (terms.cuh ljCap)
+    return lj.cutoff, lj.switch, np.array(lj.types, dtype=int), A, B, _charge_bound(nb), lj.switch_mode, cap
+
+
+def _require_ballistic(system):
+    if any(system.isVirtualSite(i) for i in range(system.getNumParticles())):
+        raise ValueError("the ballistic displacement model does not cover virtual sites (they have no mass and move with "
+                         "their parents): use strict lists")
+
+
+class _Displacement:
+    """_sigma2 for one System and one set of positions: masses, constraint groups and group geometry are read once (one
+    list search evaluates ~80 lags, and reading them through the API dominated the search), the t dependence per call."""
+
+    def __init__(self, system, positions):
+        n = system.getNumParticles()
+        self.m = np.array([system.getParticleMass(i).value_in_unit(unit.dalton) for i in range(n)])
+        parent = list(range(n))
+        def find(a):
+            while parent[a] != a:
+                parent[a] = parent[parent[a]]; a = parent[a]
+            return a
+        for k in range(system.getNumConstraints()):
+            a, b, _ = system.getConstraintParameters(k)
+            ra, rb = find(a), find(b)
+            if ra != rb: parent[ra] = rb
+        groups = defaultdict(list)
+        for i in range(n): groups[find(i)].append(i)
+        x = np.asarray(positions)
+        self.groups = []   # (members, total mass, 2 d^2 / 3 per member)
+        for members in groups.values():
+            if len(members) < 2: continue
+            mem = np.array(members); M = self.m[mem].sum()
+            com = (self.m[mem, None] * x[mem]).sum(0) / M
+            self.groups.append((mem, M, 2 * np.sum((x[mem] - com) ** 2, axis=1) / 3))
+        self.memo = {}
+
+    def __call__(self, kT, t):
+        key = (kT, t)
+        if key not in self.memo:
+            free = np.where(self.m > 0, kT * t * t / np.maximum(self.m, 1e-30), 0.0)
+            s2 = free.copy()
+            for mem, M, rot in self.groups:
+                s2[mem] = np.minimum(free[mem], kT * t * t / M + rot)
+            self.memo[key] = s2
+        return self.memo[key]
+
+
+def geometry_digest(system, positions):
+    """A short hash of what _Displacement reads from the positions: each constraint group's members and rounded
+    per-member offset (2 d^2 / 3, to 1e-4 nm^2). Part of the pair-list cache key."""
+    import hashlib
+    if unit.is_quantity(positions):
+        positions = positions.value_in_unit(unit.nanometer)
+    positions = np.array([[c for c in p] for p in positions])
+    h = hashlib.sha256()
+    for mem, M, rot in _Displacement(system, positions).groups:
+        h.update(np.asarray(mem, dtype=np.int64).tobytes())
+        h.update(np.round(rot, 4).tobytes())
+    return h.hexdigest()[:16]
 
 
 def _sigma2(system, positions, kT, t):
@@ -104,36 +166,14 @@ def _sigma2(system, positions, kT, t):
     constraint group (rigid water, X-H bonds): the group's centre of mass moves as kT t^2 / M, and the atom's offset d
     from it rotates; a rotation moves it by at most 2|d|, so its per-dimension variance is bounded by 2 d^2 / 3 and by
     its free-atom value kT t^2 / m_i (GROMACS also corrects constrained atoms, with a different approximation)."""
-    n = system.getNumParticles()
-    m = np.array([system.getParticleMass(i).value_in_unit(unit.dalton) for i in range(n)])
-    free = np.where(m > 0, kT * t * t / np.maximum(m, 1e-30), 0.0)
-    parent = list(range(n))
-    def find(a):
-        while parent[a] != a:
-            parent[a] = parent[parent[a]]; a = parent[a]
-        return a
-    for k in range(system.getNumConstraints()):
-        a, b, _ = system.getConstraintParameters(k)
-        ra, rb = find(a), find(b)
-        if ra != rb: parent[ra] = rb
-    groups = defaultdict(list)
-    for i in range(n): groups[find(i)].append(i)
-    s2 = free.copy()
-    x = np.asarray(positions)
-    for members in groups.values():
-        if len(members) < 2: continue
-        mem = np.array(members); M = m[mem].sum()
-        com = (m[mem, None] * x[mem]).sum(0) / M
-        d2 = np.sum((x[mem] - com) ** 2, axis=1)
-        s2[mem] = np.minimum(free[mem], kT * t * t / M + 2 * d2 / 3)
-    return s2
+    return _Displacement(system, positions)(kT, t)
 
 
-def _short_range(rc):
+def _short_range(rc, c=10.0):
     """The prolate short-range Coulomb kernel s(r) = 1/r - u_lr(r) and its derivative, as accelerate() sets it up
-    (c = 10, C2: s, s', s'' vanish at the cutoff)."""
+    (splitting parameter c, default 10; C2: s, s', s'' vanish at the cutoff)."""
     from .prolate import Splitting
-    sp = Splitting(rc, kind="prolate", c=10.0, c2=True)
+    sp = Splitting(rc, kind="prolate", c=float(c), c2=True)
     def s(r):
         u, du = sp.u_lr(r)
         return 1.0 / r - u, -1.0 / (r * r) - du
@@ -150,7 +190,7 @@ def _missed_density(r, sigma, rb, rho=1.0, n0=400):
 
 
 def _one_list(model, s2, volume, n_atoms, force_ms, rb, t, s_coul, nsig_classes=12, nr=240):
-    rc, rs, types, A, B, q = model
+    rc, rs, types, A, B, q, smode, (s1, e1) = model
     if t <= 0:
         return ListError(0.0, 0.0, 0.0, 0.0)
     # atom classes: (LJ type, charge, displacement-variance bin); sigma bins are geometric, the class takes the bin's max
@@ -169,6 +209,16 @@ def _one_list(model, s2, volume, n_atoms, force_ms, rb, t, s_coul, nsig_classes=
         x = np.clip((r - rs) / (rc - rs), 0, 1)
         sw = 1 + x ** 3 * (-10 + x * (15 - 6 * x)); dsw = x ** 2 * (-30 + x * (60 - 30 * x)) / (rc - rs)
     ir6 = r ** -6
+    if smode and rs < rc:
+        # CHARMM force switch (vroommnb.ljfit.fswitch_energy): A g12 - B g6 and its -dE/dr, r <= rc on this grid
+        inner = r < rs; ir3 = r ** -3
+        c12, c6 = rc ** 6 / (rc ** 6 - rs ** 6), rc ** 3 / (rc ** 3 - rs ** 3)
+        g12 = np.where(inner, ir6 * ir6 - (rs * rc) ** -6, c12 * (ir6 - rc ** -6) ** 2)
+        g6 = np.where(inner, ir6 - (rs * rc) ** -3, c6 * (ir3 - rc ** -3) ** 2)
+        h12 = np.where(inner, 12 * ir6 * ir6 / r, 12 * c12 * (ir6 - rc ** -6) * ir6 / r)
+        h6 = np.where(inner, 6 * ir6 / r, 6 * c6 * (ir3 - rc ** -3) * ir3 / r)
+        fsw_e = lambda a, b: a * g12 - b * g6
+        fsw_f = lambda a, b: a * h12 - b * h6
     E = Eabs = F2 = 0.0
     dens = {}
     nc = len(keys)
@@ -180,10 +230,13 @@ def _one_list(model, s2, volume, n_atoms, force_ms, rb, t, s_coul, nsig_classes=
                 dens[key] = _missed_density(r, sigma, rb) * dr
             Nr = dens[key]
             ta, tb = cls_t[a], cls_t[b]
-            elj0 = (A[ta, tb] * ir6 - B[ta, tb]) * ir6
-            flj0 = (12 * A[ta, tb] * ir6 - 6 * B[ta, tb]) * ir6 / r          # -dE/dr
-            elj = elj0 * sw; flj = flj0 * sw - elj0 * dsw
-            flj = np.clip(flj / r, -LJ_FR_CAP, LJ_FR_CAP) * r; elj = np.clip(elj, -LJ_E_CAP, LJ_E_CAP)
+            if smode and rs < rc:
+                elj, flj = fsw_e(A[ta, tb], B[ta, tb]), fsw_f(A[ta, tb], B[ta, tb])
+            else:
+                elj0 = (A[ta, tb] * ir6 - B[ta, tb]) * ir6
+                flj0 = (12 * A[ta, tb] * ir6 - 6 * B[ta, tb]) * ir6 / r      # -dE/dr
+                elj = elj0 * sw; flj = flj0 * sw - elj0 * dsw
+            elj, fr = lj_cap(elj, flj / r, r, s1[ta, tb], e1[ta, tb]); flj = fr * r
             qq = KE * cls_q[a] * cls_q[b]
             V = elj + qq * sr; Fm = flj - qq * dsr                           # pair energy, |force| along the pair
             pairs = counts[a] * counts[b] / volume * (0.5 if a == b else 1.0)   # rho_j * n_i (pairs once)
@@ -205,7 +258,15 @@ def _setup(system, positions, temperature, box=None):
 
 
 def _force_ms(system, positions, box=None):
-    """Mean |F|^2 of the System's nonbonded forces on the CPU (the scale the relative force error refers to)."""
+    """Mean |F|^2 of the System's nonbonded forces on the CPU (the scale the relative force error refers to), or NaN when
+    a CPU Context cannot be built for it (e.g. a CUDA-only force): then only the force_rel report is lost, not the choice."""
+    try:
+        return _force_ms_cpu(system, positions, box)
+    except Exception:
+        return float("nan")
+
+
+def _force_ms_cpu(system, positions, box=None):
     s = mm.XmlSerializer.deserialize(mm.XmlSerializer.serialize(system))
     keep = [i for i in range(s.getNumForces()) if isinstance(s.getForce(i), (mm.NonbondedForce, mm.CustomNonbondedForce))]
     for i in range(s.getNumForces()):
@@ -224,9 +285,10 @@ def measure_displacement(context, steps=200, every=1):
     returns lag (in steps) -> array, averaged over time origins. Use with estimate(displacement=...) in place of the
     ballistic model, which overestimates the motion of colliding atoms over longer list lifetimes."""
     frames = []
-    for _ in range(steps // every + 1):
+    for k in range(steps // every + 1):
+        if k:
+            context.getIntegrator().step(every)   # between samples only: no step after the last one
         frames.append(context.getState(getPositions=True).getPositions(asNumpy=True).value_in_unit(unit.nanometer).astype(np.float64))
-        context.getIntegrator().step(every)
     X = np.array(frames)
     out = {}
     for lag in range(1, len(frames)):
@@ -236,19 +298,22 @@ def measure_displacement(context, steps=200, every=1):
 
 
 def estimate(system, positions, temperature, dt, prune_buffer, prune_every, skin, rebuild_every, box=None, force_ms=None,
-             displacement=None):
+             displacement=None, c=10.0):
     """Expected errors of the inner list (cutoff + prune_buffer, pruned every prune_every steps) and the outer list
     (cutoff + skin, rebuilt every rebuild_every steps) at their oldest ages, for a stock (unconverted) System at the
     given positions (nm, or a Quantity), temperature (K) and step size (ps). The total adds the two (a union bound).
-    displacement: measure_displacement()'s result (lag in steps -> per-atom variance) instead of the ballistic model."""
+    displacement: measure_displacement()'s result (lag in steps -> per-atom variance) instead of the ballistic model.
+    c: the prolate splitting parameter the System is converted with (accelerate(..., c=))."""
+    _require_ballistic(system)
     model, x, volume, kT = _setup(system, positions, temperature, box)
+    disp = _Displacement(system, x)
     if force_ms is None:
         force_ms = _force_ms(system, positions, box)
-    n = system.getNumParticles(); rc = model[0]; s_coul = _short_range(rc)
+    n = system.getNumParticles(); rc = model[0]; s_coul = _short_range(rc, c)
     t_in, t_out = (prune_every - 1) * dt, (rebuild_every - 1) * dt
     def s2(lag, t):
         if displacement is None or lag == 0:
-            return _sigma2(system, x, kT, t)
+            return disp(kT, t)
         if lag not in displacement:
             raise ValueError(f"no measured displacement at a lag of {lag} steps (have up to {max(displacement)})")
         return displacement[lag]
@@ -259,21 +324,41 @@ def estimate(system, positions, temperature, dt, prune_buffer, prune_every, skin
     return Estimate(inner, outer, total)
 
 
+DEFAULT_SKINS = (0.15, 0.2, 0.25, 0.3, 0.4)   # outer skins choose() tries (nm)
+
+
 def choose(system, positions, temperature, dt, tolerance=0.005, displacement=None, box=None,
-           skins=(0.15, 0.2, 0.25, 0.3, 0.4), rebuild_every=(5, 10, 15, 20, 25, 30, 40),
-           prune_buffers=(0.02, 0.03, 0.05, 0.08, 0.1, 0.15), prune_every=(2, 3, 4, 5, 6, 8, 10)):
+           skins=None, rebuild_every=(5, 10, 15, 20, 25, 30, 40),
+           prune_buffers=(0.02, 0.03, 0.05, 0.08, 0.1, 0.15), prune_every=(2, 3, 4, 5, 6, 8, 10), c=10.0):
     """VROOMMNB_* settings for fixed-interval lists whose estimated drift (inner + outer, estimate().total.drift) is at
     most tolerance, in GROMACS's units (kJ/mol/ps per atom; GROMACS's default verlet-buffer-tolerance is 0.005).
     displacement=None uses GROMACS's ballistic displacement model; measure_displacement()'s result uses measured motion.
     The inner and outer lists are estimated independently (their errors add), and among the passing combinations the
     one with the lowest list-maintenance cost (a heuristic: rebuilds cost 3x a prune; larger radii a little) is chosen.
+    c: the prolate splitting parameter the System is converted with. Systems with virtual sites are refused (ValueError).
+    skins: the outer skins to try (default DEFAULT_SKINS; accelerate() passes those whose stencil fits the box).
     Returns (env, Estimate, all passing combinations as (cost, settings) sorted by cost)."""
+    if skins is None:
+        skins = DEFAULT_SKINS
+    _require_ballistic(system)
+    if not (math.isfinite(temperature) and temperature > 0):
+        raise ValueError(f"temperature {temperature} K: the ballistic model needs a positive temperature (use strict lists)")
+    if not (math.isfinite(tolerance) and tolerance > 0):
+        raise ValueError(f"tolerance {tolerance} must be finite and positive")
+    if not (math.isfinite(dt) and dt > 0):
+        raise ValueError(f"time step {dt} ps must be finite and positive")
+    if displacement is not None:
+        need = sorted({k - 1 for k in tuple(prune_every) + tuple(rebuild_every) if k - 1 != 0})
+        missing = [lag for lag in need if lag not in displacement]
+        if missing:
+            raise ValueError(f"no measured displacement at lags of {missing} steps (have {sorted(displacement)})")
     model, x, volume, kT = _setup(system, positions, temperature, box)
+    disp = _Displacement(system, x)
     force_ms = _force_ms(system, positions, box)
-    n = system.getNumParticles(); rc = model[0]; s_coul = _short_range(rc)
+    n = system.getNumParticles(); rc = model[0]; s_coul = _short_range(rc, c)
     def s2(lag, t):
         if displacement is None or lag == 0:
-            return _sigma2(system, x, kT, t)
+            return disp(kT, t)
         return displacement[lag]
     inner = {(b, k): _one_list(model, s2(k - 1, (k - 1) * dt), volume, n, force_ms, rc + b, (k - 1) * dt, s_coul)
              for b in prune_buffers for k in prune_every}
@@ -282,7 +367,7 @@ def choose(system, positions, temperature, dt, tolerance=0.005, displacement=Non
     passing = []
     for (b, npr), ei in inner.items():
         for (sk, nl), eo in outer.items():
-            if npr > nl or b > sk or ei.drift + eo.drift > tolerance:
+            if npr > nl or b > sk or not (ei.drift + eo.drift <= tolerance):   # NaN drift fails, not passes
                 continue
             cost = 3.0 / nl + 1.0 / npr + 1.5 * b + 0.3 * sk
             passing.append((cost, {"skin": sk, "rebuild_every": nl, "prune_buffer": b, "prune_every": npr,
@@ -292,7 +377,7 @@ def choose(system, positions, temperature, dt, tolerance=0.005, displacement=Non
     passing.sort(key=lambda c: c[0])
     best = passing[0][1]
     est = estimate(system, x, temperature, dt, best["prune_buffer"], best["prune_every"], best["skin"], best["rebuild_every"],
-                   box=box, force_ms=force_ms, displacement=displacement)
+                   box=box, force_ms=force_ms, displacement=displacement, c=c)
     env = {"VROOMMNB_ALGO": "tl2", "VROOMMNB_TL2_SAFE": "0", "VROOMMNB_SKIN": str(best["skin"]),
            "VROOMMNB_NLIST_EVERY": str(best["rebuild_every"]), "VROOMMNB_PRUNE_SKIN": str(best["prune_buffer"]),
            "VROOMMNB_PRUNE_EVERY": str(best["prune_every"])}

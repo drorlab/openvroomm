@@ -26,8 +26,24 @@ import os
 
 import openmm
 
-from . import vroommnb_swig as _swig  # noqa: F401
-from .vroommnb_swig import VroommNonbondedForce
+
+def _check_openmm_not_replaced():
+    """The openvroomm wheel ships its own (patched) openmm package, which pip does not know as the `openmm` distribution:
+    a later install of anything depending on `openmm` (openmmtools, pdbfixer, OpenFF, ...) pulls PyPI's openmm over it,
+    and our libraries then fail to load against it with an undefined-symbol error. Say so instead."""
+    pkg = os.path.dirname(os.path.abspath(openmm.__file__))
+    ours = os.path.join(pkg, "_vroomm_libs")
+    if os.path.isdir(ours) and os.path.realpath(openmm.version.openmm_library_path) != os.path.realpath(ours):
+        raise ImportError(
+            "the openvroomm openmm package was overwritten by another openmm install (pip installed PyPI's `openmm` for "
+            "a package that depends on it). Restore it with\n"
+            "    pip uninstall -y openmm && pip install --force-reinstall --no-deps openvroomm\n"
+            "and install openmm-dependent packages with --no-deps (or before openvroomm).")
+
+
+_check_openmm_not_replaced()
+from . import vroommnb_swig as _swig  # noqa: F401,E402
+from .vroommnb_swig import VroommNonbondedForce  # noqa: E402
 
 
 def _load_kernels():

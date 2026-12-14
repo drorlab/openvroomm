@@ -4,12 +4,13 @@
 //   exceptions     exception Coulomb and LJ, the reciprocal part cancelled            kernels/exceptions.cuh
 //   reciprocal     smooth PME with the force's grid, order and influence function     CudaVroommNBReciprocal.cu, mesh.cuh
 //   constants      self (u0) and neutralizing-background (m2) energies, dispersion    CudaVroommNBKernel.cu
-// The per-pair LJ cap (terms.cuh's LJ_FR_CAP / LJ_E_CAP) is applied as on the GPU, so that OpenMM's minimizer, which
-// mixes GPU and CPU evaluations of one line search when the GPU's fixed-point forces overflow, sees one energy function.
+// The per-pair LJ cap (vroommnb/internal/LJCap.h) is applied as on the GPU, so that OpenMM's minimizer, which mixes GPU
+// and CPU evaluations of one line search when the GPU's fixed-point forces overflow, sees one energy function.
 // FFTs: pocketfft (third_party/pocketfft_hdronly.h, BSD-3-Clause; github.com/mreineck/pocketfft branch cpp, commit
 // 4d865cba of 2026-10-18, unmodified).
 #include "ReferenceVroommNBKernel.h"
 #include "ReferencePlatform.h"
+#include "vroommnb/internal/LJCap.h"
 #include "openmm/OpenMMException.h"
 #include "openmm/System.h"
 #include "openmm/internal/ContextImpl.h"
@@ -130,12 +131,18 @@ void ReferenceCalcVroommNonbondedForceKernel::initialize(const System& system, c
         throw OpenMMException("VroommNonbondedForce must have exactly one entry per particle");
     cutoff = force.getCutoffDistance();
     switchDistance = force.getSwitchingDistance();
+    switchMode = force.getSwitchMode();
+    if (switchMode == VroommNonbondedForce::FORCE && force.usesHybridSoftcore())
+        throw OpenMMException("VroommNonbondedForce: force switching is not supported with hybrid LJ");
     alpha = force.getEwaldAlpha();
     nt = force.getNumTypes();
     if (nt > VroommNonbondedForce::MAX_TYPES)
         throw OpenMMException("VroommNonbondedForce supports at most " + to_string(VroommNonbondedForce::MAX_TYPES) + " LJ types");
     tableA = force.getTableA();
     tableB = force.getTableB();
+    capS1.resize(nt * nt); capE1.resize(nt * nt);
+    for (int t = 0; t < nt * nt; t++)
+        VroommNB::internal::ljCapPoint(tableA[t], tableB[t], cutoff, switchDistance, switchMode == VroommNonbondedForce::FORCE, capS1[t], capE1[t]);
     charges.resize(n);
     types.resize(n);
     for (int i = 0; i < n; i++) {
@@ -189,6 +196,15 @@ void ReferenceCalcVroommNonbondedForceKernel::initialize(const System& system, c
         for (int i : hybS) if (i < 0 || i >= n) throw OpenMMException("VroommNonbondedForce: hybrid soft-core particle out of range");
         for (int j : hybT) if (j < 0 || j >= n) throw OpenMMException("VroommNonbondedForce: hybrid soft-core particle out of range");
         if ((int) hybType.size() != n) throw OpenMMException("VroommNonbondedForce: the hybrid soft-core types must have one entry per particle");
+        {
+            vector<char> inS(n, 0), inT(n, 0);
+            for (int i : hybS) { if (inS[i]) throw OpenMMException("VroommNonbondedForce: the alchemical group lists a particle more than once"); inS[i] = 1; }
+            for (int j : hybT) {
+                if (inT[j] || inS[j]) throw OpenMMException("VroommNonbondedForce: the hybrid soft-core environment repeats a particle or overlaps the group");
+                inT[j] = 1;
+            }
+            for (int t : hybType) if (t < 0 || t >= (int) hybFlags.size()) throw OpenMMException("VroommNonbondedForce: hybrid soft-core type out of range");
+        }
         hybExcluded.assign(n, {});
         for (auto& pr : force.getHybridExclusions()) {
             if (pr.first < 0 || pr.first >= n || pr.second < 0 || pr.second >= n)
@@ -277,24 +293,14 @@ void ReferenceCalcVroommNonbondedForceKernel::setCharges(const vector<double>& q
     }
 }
 
-// The CUDA kernels' per-pair LJ cap (kernels/terms.cuh), in kJ/mol/nm^2 and kJ/mol.
-static const double LJ_FR_CAP = 1e5, LJ_E_CAP = 1e3;
-
 void ReferenceCalcVroommNonbondedForceKernel::ljPair(int ti, int tj, double r, double& e, double& fr) const {
     const int t = ti * nt + tj;
-    const double invR2 = 1 / (r * r), invR6 = invR2 * invR2 * invR2;
-    const double elj0 = (tableA[t] * invR6 - tableB[t]) * invR6;
-    const double flj0 = (12 * tableA[t] * invR6 - 6 * tableB[t]) * invR6 * invR2;
-    if (cutoff > switchDistance && r > switchDistance) {   // OpenMM's quintic switch on [switchDistance, cutoff]
-        const double invW = 1 / (cutoff - switchDistance), t = (r - switchDistance) * invW;
-        const double sw = 1 + t * t * t * (-10 + t * (15 - 6 * t));
-        const double dsw = t * t * (-30 + t * (60 - 30 * t)) * invW;
-        fr = flj0 * sw - elj0 * dsw / r;
-        e = elj0 * sw;
+    const double cap = VroommNB::internal::LJ_FR_CAP;
+    VroommNB::internal::ljSwitched(tableA[t], tableB[t], r, cutoff, switchDistance, switchMode == VroommNonbondedForce::FORCE, e, fr);
+    if (!(std::fabs(fr) <= cap)) {   // as terms.cuh (ljCap), after the switch: inside the cap (NaN: -cap, as fminf/fmaxf)
+        fr = fr > 0 ? cap : -cap;
+        e = capE1[t] + 0.5 * fr * (capS1[t] - r * r);
     }
-    else { fr = flj0; e = elj0; }
-    fr = std::min(std::max(fr, -LJ_FR_CAP), LJ_FR_CAP);   // as terms.cuh: after the switch, |force/r| and |energy| per pair
-    e = std::min(std::max(e, -LJ_E_CAP), LJ_E_CAP);
 }
 
 void ReferenceCalcVroommNonbondedForceKernel::shortRange(double r, double& s, double& dsr) const {
@@ -313,7 +319,12 @@ void ReferenceCalcVroommNonbondedForceKernel::shortRange(double r, double& s, do
 }
 
 void ReferenceCalcVroommNonbondedForceKernel::longRangePart(double r, double& L, double& dLr) const {
-    if (r * r >= cutoff * cutoff) { L = 1 / r; dLr = -1 / (r * r * r); return; }
+    if (r * r >= cutoff * cutoff) {
+        if (longRange) { L = 1 / r; dLr = -1 / (r * r * r); return; }   // the prolate split is compact: s = 0 beyond rc
+        L = erf(alpha * r) / r;                                            // erfc split: its direct tail is not zero there
+        dLr = (TWO_OVER_SQRT_PI * alpha * exp(-alpha * alpha * r * r) / r - L / r) / r;
+        return;
+    }
     double s, dsr;
     shortRange(r, s, dsr);
     L = 1 / r - s;
@@ -394,28 +405,42 @@ double ReferenceCalcVroommNonbondedForceKernel::exceptions(const vector<Vec3>& p
     double energy = 0;
     for (size_t k = 0; k < exA.size(); k++) {
         const int a = exA[k], b = exB[k];
-        const Vec3 d = minimumImage(pos[a] - pos[b], box);
+        const Vec3 d = minimumImage(pos[a] - pos[b], box);   // the image of the direct-space pair and the mesh correction
+        const Vec3 dr = pos[a] - pos[b];                       // the exception's own terms: raw (nonperiodic) separation
         const double r2 = d.dot(d), r = sqrt(r2), invR2 = 1 / r2;
+        const double er2 = dr.dot(dr), er = sqrt(er2), einvR2 = 1 / er2;
         const double qq = KE * charges[a] * charges[b];
-        double Lr, dLr;
-        longRangePart(r, Lr, dLr);
-        double e = KE * exCP[k] / r - qq * Lr;
-        double fr = KE * exCP[k] / r * invR2 + qq * dLr;
-        if (exLJA[k] != 0 || exLJB[k] != 0) {
-            const double invR6 = invR2 * invR2 * invR2;
-            e += (exLJA[k] * invR6 - exLJB[k]) * invR6;
-            fr += (12 * exLJA[k] * invR6 - 6 * exLJB[k]) * invR6 * invR2;
+        const bool pure = exCP[k] == 0 && exLJA[k] == 0 && exLJB[k] == 0;
+        if (r2 == 0 && er2 == 0 && pure) {   // coincident pure exclusion: the limit of -qq L(r), L(0) = u_lr(0) or
+            energy -= qq * (longRange ? u0 : TWO_OVER_SQRT_PI * alpha);   // 2 alpha/sqrt(pi); no force
+            continue;
         }
-        if (exRepeat[k] && r2 < cutoff * cutoff) {
+        double e = 0, fr = 0, ee = 0, efr = 0, efrL = 0;
+        if (er2 > 0) {   // the reciprocal space's part is removed at the raw separation (stock: erf(alpha r)/r there), which
+            double Lr, dLr;   // is the minimum image unless the pair is farther apart than half the box
+            longRangePart(er, Lr, dLr);
+            e = -qq * Lr;
+            efrL = qq * dLr;
+        }
+        if (!pure) {
+            ee = KE * exCP[k] / er;
+            efr = KE * exCP[k] / er * einvR2;
+            if (exLJA[k] != 0 || exLJB[k] != 0) {
+                const double invR6 = einvR2 * einvR2 * einvR2;
+                ee += (exLJA[k] * invR6 - exLJB[k]) * invR6;
+                efr += (12 * exLJA[k] * invR6 - 6 * exLJB[k]) * invR6 * einvR2;
+            }
+        }
+        if (exRepeat[k] && r2 < cutoff * cutoff && r2 > 0) {
             double elj, flj, s, dsr;
             ljPair(types[a], types[b], r, elj, flj);
             shortRange(r, s, dsr);
             e -= elj + qq * s;
             fr -= flj - qq * dsr;
         }
-        energy += e;
-        f[a] += d * fr;
-        f[b] -= d * fr;
+        energy += e + ee;
+        f[a] += d * fr + dr * (efr + efrL);
+        f[b] -= d * fr + dr * (efr + efrL);
     }
     return energy;
 }

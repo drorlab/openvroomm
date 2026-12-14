@@ -73,6 +73,9 @@ from openmm import unit as _unit
 %}
 }
 
+%feature("docstring") FastLMI::LangevinMiddleIntegrator::cast "The FastLMI integrator behind an Integrator reference (e.g. after XmlSerializer.deserialize), or None.
+The result is a borrowed reference: it does not own the integrator, so the owner (the object passed in) must outlive it. Using it after the owner is gone is undefined."
+
 namespace FastLMI {
 using namespace OpenMM;
 
@@ -87,6 +90,8 @@ public:
     void setFriction(double coeff);
     int getRandomNumberSeed() const;
     void setRandomNumberSeed(int seed);
+    unsigned long long getNoiseCounter() const;
+    void setNoiseCounter(unsigned long long counter);
     int getComFrequency() const;
     void setComFrequency(int frequency);
     void step(int steps);

@@ -27,6 +27,10 @@ from scipy.special import erfc as sp_erfc, erf as sp_erf
 import vroommnb
 from vroommnb import VroommNonbondedForce, prolate
 from vroommnb.convert import _prolate_setup
+from vroommnb.limits import lj_cap, lj_cap_point
+import os as _os, sys as _sys; _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), ".."))  # tests/ (tolerances.py)
+import tolerances
+TOL = tolerances.load("reference")
 
 KE = 138.935456
 failed = []
@@ -109,6 +113,7 @@ class Tiny:
         sig = rng.uniform(0.25, 0.35, self.nt); eps = rng.uniform(0.2, 1.0, self.nt)
         S = 0.5 * (sig[:, None] + sig[None, :]); E = np.sqrt(eps[:, None] * eps[None, :])
         self.A = 4 * E * S ** 12; self.B = 4 * E * S ** 6
+        self.cap = {}   # (ti, tj): the LJ cap point (lj_cap_point)
         self.q = rng.normal(0, 0.5, n)                      # net charge != 0: background term
         # exceptions: near pairs (chargeProd and LJ, plain exclusions), one pair beyond the cutoff
         d = self.min_image(self.pos[:, None] - self.pos[None, :])
@@ -179,6 +184,18 @@ class Tiny:
         uf = np.polynomial.polynomial.polyval(y, self.pf)
         return 1 / r - ue, -1 / r ** 3 - uf
 
+    def long_range(self, r):
+        """The long-range part L(r) the mesh holds for a pair (1/r - s within the cutoff; 1/r beyond with the compact
+        prolate split, erf(alpha r)/r with the erfc split) and (dL/dr)/r."""
+        if r < self.rc:
+            s, dsr = self.coul(r)
+            return 1 / r - s, -1 / r ** 3 - dsr
+        if self.mode == "erfc":
+            from math import erf, exp, sqrt, pi
+            L = erf(self.alpha * r) / r
+            return L, (2 / sqrt(pi) * self.alpha * exp(-(self.alpha * r) ** 2) - L) / r ** 2
+        return 1 / r, -1 / r ** 3
+
     def lj(self, ti, tj, r):
         A, B = self.A[ti, tj], self.B[ti, tj]
         e0 = A / r ** 12 - B / r ** 6
@@ -188,7 +205,9 @@ class Tiny:
             sw = 1 + t ** 3 * (-10 + t * (15 - 6 * t))
             dsw = t ** 2 * (-30 + t * (60 - 30 * t)) / (self.rc - self.rs)
             e0, f0 = e0 * sw, f0 * sw - e0 * dsw / r
-        return np.clip(e0, -1e3, 1e3), np.clip(f0, -1e5, 1e5)   # the per-pair LJ cap, as terms.cuh
+        if (ti, tj) not in self.cap:
+            self.cap[ti, tj] = lj_cap_point(A, B, self.rc, self.rs, False)
+        return lj_cap(e0, f0, r, *self.cap[ti, tj])   # the per-pair LJ cap, as terms.cuh
 
     def direct(self, pos):
         """All non-excluded pairs, every image within the cutoff (translations up to +-2 lattice vectors)."""
@@ -230,14 +249,23 @@ class Tiny:
                 E += elj + qq * s; fr = flj - qq * dsr
                 F[i] += fr * d; F[j] -= fr * d
         for (i, j, cp, sig, eps) in self.ex:
+            # cancellation of the pair kernel's direct term at the minimum image, and of the mesh's long-range part L at
+            # the raw separation (stock subtracts erf(alpha r)/r there); the exception's own Coulomb and LJ at the raw
+            # separation too, as NonbondedForce's nonperiodic exceptions (atoms here may sit lattice vectors apart)
             d = self.min_image(pos[i] - pos[j]); r = np.linalg.norm(d)
+            dr = pos[i] - pos[j]; rr = np.linalg.norm(dr)
             qq = KE * self.q[i] * self.q[j]
-            e = KE * cp / r - qq / r; fr = e / r ** 2
+            e = fr = 0.0
             if r < self.rc:
+                s, dsr = self.coul(r)
                 elj, flj = self.lj(self.types[i], self.types[j], r)
-                e -= elj; fr -= flj
+                e = -qq * s - elj; fr = qq * dsr - flj
+            L, dLr = self.long_range(rr)
+            E -= qq * L; F[i] += qq * dLr * dr; F[j] -= qq * dLr * dr
             A, B = 4 * eps * sig ** 12, 4 * eps * sig ** 6
-            e += A / r ** 12 - B / r ** 6; fr += (12 * A / r ** 12 - 6 * B / r ** 6) / r ** 2
+            er = KE * cp / rr + A / rr ** 12 - B / rr ** 6
+            frr = KE * cp / rr ** 3 + (12 * A / rr ** 12 - 6 * B / rr ** 6) / rr ** 2
+            E += er; F[i] += frr * dr; F[j] -= frr * dr
             E += e; F[i] += fr * d; F[j] -= fr * d
         return E, F
 
@@ -371,8 +399,10 @@ def ewald_reference(pos, q, box, split, excl, cp, recip):
     dd = cand[np.arange(len(dd)), np.argmin(np.sum(cand ** 2, -1), 1)]
     r = np.linalg.norm(dd, axis=1)
     ul, dul = split.u_lr(r)
-    Ep = float(np.sum(KE * (cp / r - q[a] * q[b] * ul)))
-    fv = (-KE * (-cp / r ** 2 - q[a] * q[b] * dul) / r)[:, None] * dd
+    # the mesh correction at the minimum image; the exception's own cp/r at the raw separation (nonperiodic exceptions)
+    draw = pos[a] - pos[b]; rraw = np.linalg.norm(draw, axis=1)
+    Ep = float(np.sum(KE * (cp / rraw - q[a] * q[b] * ul)))
+    fv = (-KE * (-q[a] * q[b] * dul) / r)[:, None] * dd + (KE * cp / rraw ** 3)[:, None] * draw
     for c in range(3):
         F[:, c] += np.bincount(a, fv[:, c], minlength=N) - np.bincount(b, fv[:, c], minlength=N)
     Er, Fr = recip(pos, q, box)
@@ -408,7 +438,7 @@ def part1(platform):
         Er, Fr = t.total(t.pos)
         de, df = abs(E - Er) / max(1.0, abs(Er)), fmax(F, Fr)
         worst = max(worst, de, df)
-        check(de < 1e-10 and df < 1e-10, f"{platform} tiny {label}: vs numpy brute force",
+        check(de < TOL["brute_force"]["energy"] and df < TOL["brute_force"]["force"], f"{platform} tiny {label}: vs numpy brute force",
               f"E {E:.10f} vs {Er:.10f} (rel {de:.1e}), max |dF|/max|F| {df:.1e}")
     # the mesh against an exact k-sum (no mesh) at a fine grid, where the mesh error is ~1e-9 (64^3: 3e-7, 96^3: 8e-9):
     # checks the triclinic conventions independently of the numpy mesh above, which follows the CUDA code's
@@ -422,14 +452,14 @@ def part1(platform):
         Er = E1 + E2 + Ek - 0.5 * KE * np.sum(t.q ** 2) * t.u0 - KE * t.q.sum() ** 2 * np.pi * t.rc ** 2 * t.m2 / V
         Fr = F1 + F2 + Fk
         de, df = abs(E - Er) / abs(Er), fmax(F, Fr)
-        check(de < 1e-8 and df < 1e-6, f"{platform} tiny {label}, grid {t.grid}, order 6: vs exact k-sum ({nk} k vectors)",
+        check(de < TOL["exact_ksum"]["energy"] and df < TOL["exact_ksum"]["force"], f"{platform} tiny {label}, grid {t.grid}, order 6: vs exact k-sum ({nk} k vectors)",
               f"E {E:.8f} vs {Er:.8f} (rel {de:.1e}), max |dF|/max|F| {df:.1e}")
     # the test's own mesh against prolate.spme (rectangular, exact H instead of the table)
     t = Tiny(box=RECT, mode="recip", order=5, influence=1)
     Em, Fm = t.mesh(t.pos)
     sp = prolate.Splitting(t.rc, kind="prolate", c=10.0, c2=True)
     Ep, Fp = prolate.spme(t.pos, t.q, np.diag(t.box), t.grid, 5, sp, influence_kind="averaged")
-    check(abs(Em - Ep) / abs(Ep) < 1e-6 and fmax(Fm, Fp) < 1e-6, "numpy mesh reference vs prolate.spme",
+    check(abs(Em - Ep) / abs(Ep) < TOL["numpy_mesh_vs_prolate"]["energy"] and fmax(Fm, Fp) < TOL["numpy_mesh_vs_prolate"]["force"], "numpy mesh reference vs prolate.spme",
           f"rel E {abs(Em - Ep) / abs(Ep):.1e}, max dF {fmax(Fm, Fp):.1e} (tabulated vs exact H)")
     # finite differences of the kernel's energy (forcePoly = the energy polynomial's derivative: the converter's
     # separately truncated series differ by ~1e-5 relative, by design)
@@ -450,7 +480,7 @@ def part1(platform):
                 p[i, d] -= 2 * h; em = energy(p)
                 errs.append(abs(-(ep - em) / (2 * h) - F[i, d]))
         err = max(errs) / np.abs(F).max()
-        check(err < 1e-6, f"{platform} tiny {label}: finite differences", f"max |dE/dx + F| / max|F| = {err:.1e} (h = 1e-5 nm)")
+        check(err < TOL["finite_difference"]["value"], f"{platform} tiny {label}: finite differences", f"max |dE/dx + F| / max|F| = {err:.1e} (h = 1e-5 nm)")
     return worst
 
 
@@ -529,7 +559,7 @@ def part2(label, system, pos, box, platform="CPU", oracle=True):
         kind = {0: "spme", 1: "averaged"}[cpf.getReciprocalInfluence()]
         Er, Fr, parts = prolate.total(pos, q, np.diag(box), sp, excl, cp, recip="spme", n=(nx, ny, nz), p=order, influence_kind=kind)
         de = abs(E - Er) / abs(Er)
-        check(de < 1e-6 and frel(F, Fr) < 1e-5, f"{platform} {label}: electrostatics vs prolate.total (spme {nx}x{ny}x{nz}, order {order})",
+        check(de < TOL["prolate_total"]["energy"] and frel(F, Fr) < TOL["prolate_total"]["force"], f"{platform} {label}: electrostatics vs prolate.total (spme {nx}x{ny}x{nz}, order {order})",
               f"E {E:.4f} vs {Er:.4f} (rel {de:.1e}), rel RMS dF {frel(F, Fr):.1e}, max {fmax(F, Fr):.1e}")
     if oracle and not rect:   # electrostatics against the independent reference for any box
         es, x = electrostatics_only(acc)
@@ -544,12 +574,12 @@ def part2(label, system, pos, box, platform="CPU", oracle=True):
         mesh = lambda p_, q_, b_: mesh_reference(p_, q_, b_, grid, order, cpf.getReciprocalInfluence(), dk, H)
         Er, Fr = ewald_reference(pos, q, box, sp, excl, cp, mesh)
         de = abs(E - Er) / abs(Er)
-        check(de < 1e-6 and frel(F, Fr) < 1e-5, f"{platform} {label}: electrostatics vs numpy reference (SPME {grid}, order {order})",
+        check(de < TOL["numpy_reference"]["energy"] and frel(F, Fr) < TOL["numpy_reference"]["force"], f"{platform} {label}: electrostatics vs numpy reference (SPME {grid}, order {order})",
               f"E {E:.4f} vs {Er:.4f} (rel {de:.1e}), rel RMS dF {frel(F, Fr):.1e}, max {fmax(F, Fr):.1e}")
         ks = lambda p_, q_, b_: ksum_reference(p_, q_, b_, dk, H, k_table(dk, H))[:2]
         Ek, Fk = ewald_reference(pos, q, box, sp, excl, cp, ks)
         de = abs(E - Ek) / abs(Ek)
-        check(de < 1e-4 and frel(F, Fk) < 1e-3, f"{platform} {label}: electrostatics vs exact k-sum (mesh error)",
+        check(de < TOL["exact_ksum_mesh"]["energy"] and frel(F, Fk) < TOL["exact_ksum_mesh"]["force"], f"{platform} {label}: electrostatics vs exact k-sum (mesh error)",
               f"E {E:.4f} vs {Ek:.4f} (rel {de:.1e}), rel RMS dF {frel(F, Fk):.1e}")
     # whole System against stock OpenMM PME (tolerance 1e-6) on the CPU platform
     ref = clone(system)
@@ -559,7 +589,7 @@ def part2(label, system, pos, box, platform="CPU", oracle=True):
     E, F = evaluate(acc, pos, box, platform)
     Er, Fr = evaluate(ref, pos, box, "CPU")
     de = abs(E - Er) / abs(Er)
-    check(de < 1e-4 and frel(F, Fr) < 1e-3, f"{platform} {label}: total vs stock OpenMM PME 1e-6 (CPU)",
+    check(de < TOL["stock_pme"]["energy"] and frel(F, Fr) < TOL["stock_pme"]["force"], f"{platform} {label}: total vs stock OpenMM PME 1e-6 (CPU)",
           f"E {E:.3f} vs {Er:.3f} (rel {de:.1e}), rel RMS dF {frel(F, Fr):.1e} ({time.time() - t0:.0f} s)")
     return acc
 
@@ -575,7 +605,7 @@ def part3():
         except Exception as e:
             check(False, f"Context on {plat}", str(e))
     if len(E) == 2:
-        check(abs(E["CPU"] - E["Reference"]) < 1e-9 * abs(E["CPU"]), "CPU and Reference agree")
+        check(abs(E["CPU"] - E["Reference"]) < TOL["cpu_reference"]["energy"] * abs(E["CPU"]), "CPU and Reference agree")
     # updateParametersInContext: charges and an exception chargeProd
     ctx = mm.Context(t.system, mm.VerletIntegrator(0.001), mm.Platform.getPlatformByName("CPU"))
     ctx.setPeriodicBoxVectors(*[mm.Vec3(*v) for v in t.box]); ctx.setPositions(t.pos)
@@ -587,7 +617,7 @@ def part3():
     t.force.updateParametersInContext(ctx)
     e1 = ctx.getState(getEnergy=True).getPotentialEnergy()._value
     fresh, _ = evaluate(t.system, t.pos, t.box, "CPU")
-    check(abs(e1 - fresh) < 1e-9 * abs(fresh) and abs(e1 - e0) > 1e-3, "updateParametersInContext",
+    check(abs(e1 - fresh) < TOL["update_parameters"]["energy"] * abs(fresh) and abs(e1 - e0) > TOL["update_parameters"]["min_change"], "updateParametersInContext",
           f"{e0:.6f} -> {e1:.6f}, fresh Context {fresh:.6f}")
     # global-parameter charge offsets
     t2 = Tiny(box=RECT, mode="recip", order=4, influence=0, seed=3)
@@ -604,7 +634,7 @@ def part3():
     q, ty = ref.force.getParticleParameters(2); ref.force.setParticleParameters(2, q + 0.4, ty)
     ref.force.setExceptionChargeProd(2, ref.force.getExceptionChargeProd(2) - 0.1)
     er, _ = evaluate(ref.system, ref.pos, ref.box, "CPU")
-    check(abs(e1 - er) < 1e-9 * abs(er) and abs(e1 - e0) > 1e-3, "global-parameter charge offsets (setParameter)",
+    check(abs(e1 - er) < TOL["charge_offsets"]["energy"] * abs(er) and abs(e1 - e0) > TOL["charge_offsets"]["min_change"], "global-parameter charge offsets (setParameter)",
           f"lam 0: {e0:.6f}, lam 1: {e1:.6f}, baked-in charges {er:.6f}")
     # force groups
     t3 = Tiny(box=RECT, mode="lr", seed=4)
@@ -614,7 +644,7 @@ def part3():
     e3, _ = evaluate(t3.system, t3.pos, t3.box, "CPU", groups={3})
     e0, _ = evaluate(t3.system, t3.pos, t3.box, "CPU", groups={0})
     eall, _ = evaluate(t3.system, t3.pos, t3.box, "CPU")
-    check(abs(e3 - ecp) < 1e-9 * abs(ecp) and abs(eall - e3 - e0) < 1e-9 * abs(eall) and abs(e0) > 0, "force groups",
+    check(abs(e3 - ecp) < TOL["force_groups"]["energy"] * abs(ecp) and abs(eall - e3 - e0) < TOL["force_groups"]["energy"] * abs(eall) and abs(e0) > 0, "force groups",
           f"group 3 {e3:.6f} (VroommNonbondedForce alone {ecp:.6f}), group 0 {e0:.6f}, all {eall:.6f}")
     # soft-core / intramolecular LJ: a clear error
     for what in ("soft-core", "intramolecular LJ"):
@@ -643,8 +673,39 @@ def clash(system, pos, gap):
     return p, o1, o2
 
 
-# Known limitation (README): inside the per-pair LJ cap the energy is clamped to a constant while the force is clamped to
-# a nonzero value, so L-BFGS cannot separate pairs closer than ~0.1 nm (O-O); 0.15 nm, a realistic clash, separates.
+def cap_gradient(platform):
+    """Two neutral LJ particles (sigma 0.3 nm, epsilon 1 kJ/mol) at separations from deep inside the per-pair LJ cap
+    (E ~ 2e5 kJ/mol uncapped at 0.12 nm) through its onset (force/r 1e5 kJ/mol/nm^2 at 0.2056 nm, E 333 kJ/mol) to the
+    normal range: the force along the pair must equal -dE/dr by central differences (B21: the old separately clamped
+    energy was flat, dE/dr = 0, where the force was 1e4 kJ/mol/nm)."""
+    s = mm.System()
+    nb = mm.NonbondedForce(); nb.setNonbondedMethod(mm.NonbondedForce.PME); nb.setCutoffDistance(0.9)
+    for _ in range(2):
+        s.addParticle(16.0); nb.addParticle(0.0, 0.3, 1.0)
+    s.addForce(nb)
+    box = np.eye(3) * 3.0
+    s.setDefaultPeriodicBoxVectors(*[mm.Vec3(*v) for v in box])
+    s, _ = vroommnb.accelerate(s, None, list_tolerance="strict", box=[mm.Vec3(*v) for v in box])
+    props = {"Precision": "mixed"} if platform == "CUDA" else {}
+    ctx = mm.Context(s, mm.VerletIntegrator(0.001), mm.Platform.getPlatformByName(platform), props)
+    h = 1e-4 if platform == "CUDA" else 1e-6   # float energies on CUDA: a wider difference
+    def state(r):   # at the origin: the CUDA kernels see float positions, which round to ~1.5e-8 nm here (2.4e-7 at 2 nm)
+        ctx.setPositions([mm.Vec3(0.0, 0.0, 0.0), mm.Vec3(r, 0.0, 0.0)])
+        st = ctx.getState(getEnergy=True, getForces=True)
+        return st.getPotentialEnergy()._value, st.getForces(asNumpy=True)._value[1][0]
+    worst, at = 0.0, None
+    for r in (0.12, 0.15, 0.18, 0.2, 0.204, 0.2055, 0.2058, 0.207, 0.22, 0.26):
+        _, f = state(r)
+        fd = -(state(r + h)[0] - state(r - h)[0]) / (2 * h)
+        err = abs(fd - f) / max(abs(f), 1.0)
+        if err > worst:
+            worst, at = err, f"r {r} nm: F {f:.1f}, -dE/dr {fd:.1f}"
+    check(worst < (TOL["cap_gradient"]["cuda"] if platform == "CUDA" else TOL["cap_gradient"]["reference"]), f"{platform} LJ cap: force = -dE/dr through the cap",
+          f"worst relative difference {worst:.1e} ({at}; h = {h} nm)")
+
+
+# The per-pair LJ cap keeps the force the gradient of the energy, so L-BFGS's line search works inside it (with
+# separately clamped energy and force it could stall: B21).
 def minimize_clash(system, pos, box, platform, gap, label, overflow=False):
     """LocalEnergyMinimizer from a clash: the second water's O gap nm from the first's. overflow: also a stiff bond
     (k = 1e10 kJ/mol/nm^2, 1 nm from its length) between the two Os, whose 1e10 kJ/mol/nm force overflows the GPU's
@@ -672,7 +733,7 @@ def minimize_clash(system, pos, box, platform, gap, label, overflow=False):
     e1 = st.getPotentialEnergy()._value
     q = np.array(st.getPositions(asNumpy=True)._value)
     r = np.linalg.norm(q[o1] - q[o2])
-    check(np.isfinite(e1) and e1 < e0 and r > 0.2, name, f"E {e0:.3e} -> {e1:.4e}, O-O {gap} -> {r:.3f} nm ({time.time() - t0:.0f} s)")
+    check(np.isfinite(e1) and e1 < e0 and r > TOL["clash_minimization"]["min_distance"], name, f"E {e0:.3e} -> {e1:.4e}, O-O {gap} -> {r:.3f} nm ({time.time() - t0:.0f} s)")
 
 
 # ---- 4. CUDA -------------------------------------------------------------------------------------------------------------
@@ -680,7 +741,7 @@ def part4(label, acc, pos, box):
     E, F = evaluate(acc, pos, box, "CPU")
     Eg, Fg = evaluate(acc, pos, box, "CUDA", props={"Precision": "mixed"})
     de = abs(E - Eg) / abs(E)
-    check(de < 1e-5 and frel(Fg, F) < 1e-4, f"CPU vs CUDA {label}", f"E {E:.4f} vs {Eg:.4f} (rel {de:.1e}), rel RMS dF {frel(Fg, F):.1e}")
+    check(de < TOL["cpu_vs_cuda"]["energy"] and frel(Fg, F) < TOL["cpu_vs_cuda"]["force"], f"CPU vs CUDA {label}", f"E {E:.4f} vs {Eg:.4f} (rel {de:.1e}), rel RMS dF {frel(Fg, F):.1e}")
 
 
 def main():
@@ -697,14 +758,16 @@ def main():
         accs.append((label, part2(label, system, pos, box), pos, box))
     part3()
     label, acc, pos, box = accs[0]
+    cap_gradient("Reference")
     for overflow in (False, True):
         minimize_clash(acc, pos, box, "CPU", 0.15, f"{label}, O-O 0.15 nm", overflow)
     if not cuda:
-        for name in ["CPU vs CUDA (each system)", "CUDA minimize through a clash (CPU fallback)", "CUDA minimize equilibrated system"]:
+        for name in ["CPU vs CUDA (each system)", "CUDA LJ cap gradient", "CUDA minimize through a clash (CPU fallback)", "CUDA minimize equilibrated system"]:
             report("SKIP", name, "no CUDA")
     else:
         for label, acc, pos, box in accs:
             part4(label, acc, pos, box)
+        cap_gradient("CUDA")
         label, acc, pos, box = accs[0]
         for overflow in (False, True):
             minimize_clash(acc, pos, box, "CUDA", 0.15, f"{label}, O-O 0.15 nm", overflow)

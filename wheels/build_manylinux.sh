@@ -7,7 +7,7 @@
 #   the wheels (wheels/make_wheel.py), runs auditwheel repair, and checks the GLIBC/GLIBCXX symbol versions.
 #   Takes ~10 min on 32 cores. Env: PYTHONS="cp312-cp312" for one Python, WORK_DIR=... to keep the build tree,
 #   IMAGE=... for another image tag,
-#   WHEEL_VERSION=1.2.0rc1 to override the version (e.g. for TestPyPI).
+#   WHEEL_VERSION=1.2.1rc1 to override the version (e.g. for TestPyPI).
 set -euo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 OUT=$(realpath -m "${1:-./wheelhouse}")

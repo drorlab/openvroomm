@@ -52,7 +52,10 @@ python -m openmm.testInstallation
 vroomm-check                       # forces, dynamics and a speed comparison on your GPU
 ```
 
-`openvroomm` provides the `openmm` module, so install it in an environment without another OpenMM. On CentOS 7 and
+`openvroomm` provides the `openmm` module, so install it in an environment without another OpenMM. pip doesn't know
+it as the `openmm` distribution, so a package that depends on `openmm` (openmmtools, pdbfixer, OpenFF, ...) would pull
+PyPI's OpenMM over it: install such packages with `--no-deps` (and their other dependencies separately), or before
+`openvroomm`. `import vroommnb` detects an overwritten install and prints how to restore it. On CentOS 7 and
 other systems with glibc older than 2.28, use `pip install --only-binary=:all: openvroomm` so pip picks numpy and
 scipy releases that still have wheels for them.
 
@@ -68,7 +71,7 @@ python simulate_gpcr.py            # OpenVrooMM
 python simulate_gpcr.py --stock    # the same run in stock OpenMM, for comparison
 ```
 
-Each runs 10,000 steps (40 ps), reports ns/day and writes `gpcr.dcd`. The first accelerated run spends a minute or
+Each runs 10,000 steps (40 ps), reports ns/day and writes `gpcr.dcd` (`gpcr_stock.dcd` with `--stock`). The first accelerated run spends a minute or
 two choosing the pair-list settings (cached afterwards). On an NVIDIA L4 it runs at about 470 ns/day, against
 about 200 ns/day in stock OpenMM. `examples/` also has OpenMM's own small protein examples with the two-line change.
 
@@ -195,7 +198,10 @@ CustomNonbondedForce left in OpenMM. `verbose=True` prints the full conversion r
 - **Soft-core LJ:** two common Beutler forms, and OpenFE's hybrid-topology soft-core, are evaluated natively.
   Other forms stay in OpenMM.
 - **OpenFE:** `import vroommnb.openfe; vroommnb.openfe.enable()`, or `VROOMMNB_OPENFE=1 openfe quickrun ...`. This runs
-  OpenFE's RelativeHybridTopologyProtocol unchanged, with the accelerated System and FastLMI.
+  OpenFE's RelativeHybridTopologyProtocol unchanged, with the accelerated System and FastLMI. The hook's options and state are per process (module-level): run one
+  accelerated OpenFE run per process at a time, and do not change `enable()` options while a run is in progress.
+  With FastLMI the hybrid System's CMMotionRemover is removed and FastLMI removes the center-of-mass motion at the
+  remover's frequency, at least every 100 steps (as `accelerate()` does).
 - **ATM:** AToM-OpenMM's ATMForce picks the force up as a nonbonded force. Set `INTEGRATOR = langevinmiddle` in the
   AToM control file to use FastLMI.
 
@@ -229,6 +235,17 @@ Choosing the mode in `accelerate()` / `accelerate_simulation()`:
   margin, and `prune_every` (steps) how often it is re-pruned. The first default run prints the values it chose, so
   you can pass them back.
 
+- **Replica exchange and annealing:** the lists are chosen for the integrator's temperature and step size, and atoms
+  move farther when hotter or with a longer step. Pass `list_temperature=` the hottest state the run will reach (as
+  GROMACS sizes its buffer for the highest temperature), for example the top replica of openmmtools' `MultiStateSampler`,
+  which changes one integrator's temperature with `setTemperature`; the lists are chosen for the larger of that and the
+  integrator's temperature. As a safety net the force remembers the temperature and step size its lists were chosen for
+  (`getPairListTemperature()`, `getPairListStepSize()`; unknown, and not checked, with `pair_lists=dict(...)` or a file
+  from an older version) and compares them with FastLMI's on every evaluation, at no measurable cost. If the integrator is
+  more than 0.1% hotter, or steps longer, the force evaluates with strict lists (exact, slower) and prints one warning to
+  stderr; when `setTemperature` / `setStepSize` bring the conditions back it returns to the fixed schedule. Integrators
+  other than FastLMI are not checked (a CompoundIntegrator is: its current member counts).
+
 The settings are stored on the force and serialized with the System.
 
 ## Accuracy and limits
@@ -237,7 +254,8 @@ The settings are stored on the force and serialized with the System.
   accurate approximation. Compare relative quantities.
 - **Validation:**
   - The patched build passes OpenMM's own test suite. OpenVrooMM's tests cover force conversion, API behavior,
-    serialization, reference kernels, pair-list handling, soft-core forces, and OpenMMTools compatibility.
+    serialization, reference kernels, pair-list handling, soft-core forces, and OpenMMTools compatibility. Run them
+    with `python tests/run.py --tier quick|most|all` (see `tests/README.md`).
   - Force and energy results were compared with stock PME and with PME converged to a tighter tolerance; list-buffer
     runs were also checked against strict lists along dynamics.
   - Dynamics checks include NVE energy drift, NPT box and density behavior, NVT ensemble properties, and FEP energy
@@ -246,8 +264,14 @@ The settings are stored on the force and serialized with the System.
 - **Currently unsupported force types:** LJ-PME; sigma/epsilon parameter offsets; dU/dlambda derivatives.
 - **LJ types:** at most 256; more than 64 use a slower kernel.
 - **Untested:** virtual sites and Drude particles.
-- **Minimization:** we recommend minimize raw structures with stock OpenMM first, before calling `accelerate`. Each pair's LJ is capped far above
-  equilibrated values, so severe clashes resolve more weakly.
+- **Minimization:** we recommend minimizing raw structures with stock OpenMM first, before calling `accelerate`. Each pair's LJ
+  force/r is capped at 1e5 kJ/mol/nm², far above equilibrated values (heavy-atom pairs reach it closer than about 0.21 nm,
+  at ~350 kJ/mol): closer in, the force no longer grows, and the energy is its exact integral, so minimizers still work.
+  Severe clashes resolve more weakly, and the energy of a structure with clashes is lower than stock OpenMM's.
+- **Many simulations on one GPU:** with several processes sharing a GPU by time-slicing (more than a couple, without
+  NVIDIA MPS), runs can rarely stop with "an illegal memory access" (about 3% of 40 ps runs with 6 processes on an L4).
+  It comes from cuFFT running on a parallel CUDA-graph branch while the driver switches between processes, and does not
+  happen under MPS. Run with MPS, or set `VROOMMNB_PME_OVERLAP=2` (about 4% slower).
 - **Reproducibility:** runs are not bit-for-bit reproducible. Float atomics and the per-step sort order make
   trajectories diverge after a few hundred steps, as in most GPU MD engines, and energies vary by about 0.01-0.03
   kJ/mol between evaluations. But these trajectories are all sampling the same distribution!

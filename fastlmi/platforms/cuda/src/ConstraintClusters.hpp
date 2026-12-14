@@ -138,20 +138,36 @@ inline ConstraintClusters findConstraintClusters(const OpenMM::System& system) {
         const float fPQ = (float) lengthPQ;
         const float fPR = (float) lengthPR;
         const float fQR = (float) edges[edgeQR].length;
+        // Candidate apexes, in preference order: an atom whose two constraints are
+        // equal.  SETTLE's frame puts the centre of mass on the apex-to-base axis,
+        // which holds only when the two outer atoms have equal mass (otherwise the
+        // solve would translate the molecule), so an apex is usable only then.  A
+        // triangle with no usable apex is left unclaimed (and so reaches the
+        // unsupported-constraint check).  Zero-area or nearly collinear triangles
+        // (sides 1, 1, 2) are refused too: the apex height must be a non-negligible
+        // fraction of the side.
+        struct Candidate { int apex, b1, b2; float side, base; };
+        const Candidate candidates[3] = {{p, q, r, fPQ, fQR}, {q, p, r, fPQ, fPR}, {r, p, q, fPR, fPQ}};
+        const bool equalSides[3] = {fPQ == fPR, fPQ == fQR, fPR == fQR};
+        bool found = false;
         OpenMM::mm_int4 atoms(0, 0, 0, 0);
         OpenMM::mm_float2 params(0.0f, 0.0f);
-        if (fPQ == fPR) {
-            atoms = OpenMM::mm_int4(p, q, r, 0);
-            params = OpenMM::mm_float2(fPQ, fQR);
-        } else if (fPQ == fQR) {
-            atoms = OpenMM::mm_int4(q, p, r, 0);
-            params = OpenMM::mm_float2(fPQ, fPR);
-        } else if (fPR == fQR) {
-            atoms = OpenMM::mm_int4(r, p, q, 0);
-            params = OpenMM::mm_float2(fPR, fPQ);
-        } else {
-            continue;   // three different lengths: left to the star search
+        for (int c = 0; c < 3 && !found; c++) {
+            if (!equalSides[c])
+                continue;
+            const Candidate& k = candidates[c];
+            if (differsRelatively(1.0 / system.getParticleMass(k.b1), 1.0 / system.getParticleMass(k.b2)))
+                continue;
+            const double d = k.side, base = k.base;
+            const double h2 = d * d - 0.25 * base * base;
+            if (!(d > 0.0) || !(base > 0.0) || !(h2 > 1e-3 * d * d))
+                continue;
+            atoms = OpenMM::mm_int4(k.apex, k.b1, k.b2, 0);
+            params = OpenMM::mm_float2(k.side, k.base);
+            found = true;
         }
+        if (!found)
+            continue;   // unequal outer masses, degenerate, or three different lengths
         result.settleAtoms.push_back(atoms);
         result.settleParams.push_back(params);
         taken[p] = taken[q] = taken[r] = 1;

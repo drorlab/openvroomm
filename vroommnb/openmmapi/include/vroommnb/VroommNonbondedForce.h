@@ -3,6 +3,7 @@
 
 #include "openmm/Context.h"
 #include "openmm/Force.h"
+#include "openmm/OpenMMException.h"
 #include <string>
 #include <utility>
 #include <vector>
@@ -40,6 +41,12 @@ public:
     VroommNonbondedForce(double cutoff, double switchDistance, double ewaldAlpha);
     /** The VroommNonbondedForce behind a Force reference (e.g. System::getForce() after XmlSerializer::deserialize), or nullptr. */
     static VroommNonbondedForce* cast(OpenMM::Force& force);
+    /** index, or an OpenMMException when it is outside [0, size) (the Python API reaches these accessors directly). */
+    static int checkedIndex(int index, size_t size, const char* what) {
+        if (index < 0 || (size_t) index >= size)
+            throw OpenMM::OpenMMException(std::string("VroommNonbondedForce: ") + what + " index " + std::to_string(index) + " out of range");
+        return index;
+    }
     int getNumParticles() const { return (int) charges.size(); }
     int addParticle(double charge, int type);
     void getParticleParameters(int index, double& charge, int& type) const;
@@ -53,23 +60,26 @@ public:
      * exclusion). This force handles the pair completely: no direct-space LJ or Coulomb, and the
      * reciprocal-space part is cancelled -- -qi qj u_lr with the long-range kernel, or with Ewald
      * -qi qj erf(alpha r)/r (the correction a NonbondedForce adds itself when direct space is on).
+     * Each entry is applied on its own: a pair listed more than once is corrected (and its exception terms added) once
+     * per entry, which is not a single exception (OpenMM's NonbondedForce refuses repeated pairs). List each pair once;
+     * the converters do (one entry per NonbondedForce exception).
      */
     int addException(int particle1, int particle2, double chargeProd, double sigma = 0, double epsilon = 0);
     int addExclusion(int particle1, int particle2) { return addException(particle1, particle2, 0.0); }
     int getNumExclusions() const { return (int) exclusions.size(); }
     void getExclusionParticles(int index, int& particle1, int& particle2) const;
-    double getExceptionChargeProd(int index) const { return exceptionChargeProds[index]; }
+    double getExceptionChargeProd(int index) const { return exceptionChargeProds.at(checkedIndex(index, exceptionChargeProds.size(), "exception")); }
     /**
      * Exception LJ A/r^12 - B/r^6 (from addException's sigma, epsilon: A = 4 eps sigma^12,
      * B = 4 eps sigma^6), never cut off or switched -- AMBER 1-4 terms, or CHARMM 1-4 terms folded
      * in from a separate bond force with addExceptionLJ (which adds to A and B).
      */
-    void getExceptionLJ(int index, double& A, double& B) const { A = exceptionA[index]; B = exceptionB[index]; }
-    void addExceptionLJ(int index, double A, double B) { exceptionA[index] += A; exceptionB[index] += B; }
+    void getExceptionLJ(int index, double& A, double& B) const { checkedIndex(index, exceptionA.size(), "exception"); A = exceptionA[index]; B = exceptionB[index]; }
+    void addExceptionLJ(int index, double A, double B) { checkedIndex(index, exceptionA.size(), "exception"); exceptionA[index] += A; exceptionB[index] += B; }
     /** Long-range dispersion correction: energy += coefficient / volume (as NonbondedForce's). */
     void setDispersionCoefficient(double c) { dispersionCoefficient = c; }
     double getDispersionCoefficient() const { return dispersionCoefficient; }
-    void setExceptionChargeProd(int index, double chargeProd) { exceptionChargeProds[index] = chargeProd; }
+    void setExceptionChargeProd(int index, double chargeProd) { exceptionChargeProds[checkedIndex(index, exceptionChargeProds.size(), "exception")] = chargeProd; }
     /** chargeProd of exception index += p * chargeProdScale (global parameter p, as for particles). */
     int addExceptionParameterOffset(const std::string& parameter, int exceptionIndex, double chargeProdScale);
     int getNumExceptionParameterOffsets() const { return (int) exceptionOffsets.size(); }
@@ -77,13 +87,19 @@ public:
     /**
      * Has no effect; kept for compatibility (and still serialized). Pairs are never skipped by distance: what bounds
      * close contacts (excluded pairs, whose LJ the exception kernel subtracts again) is the cap on each pair's LJ
-     * force/r and energy in the CUDA kernels (LJ_FR_CAP, LJ_E_CAP; the Reference/CPU kernel skips excluded pairs and
-     * has no cap).
+     * force/r at 1e5 kJ/mol/nm^2, with the energy its exact integral (vroommnb/internal/LJCap.h; the Reference/CPU kernel
+     * applies the same cap).
      */
     void setLJFloor(double r) { ljFloor = r; }
     double getLJFloor() const { return ljFloor; }
     double getCutoffDistance() const { return cutoff; }
     double getSwitchingDistance() const { return switchDistance; }
+    /** LJ switching style on [switchingDistance, cutoff]: POTENTIAL (default: energy times OpenMM's quintic smoothstep) or
+     *  FORCE (CHARMM force switching, Steinbach & Brooks 1994: the r^-12 and r^-6 terms each switched, vfswitch; energy shifted
+     *  below the switch distance for continuity). Force switching is not supported with soft-core, intramolecular or hybrid LJ. */
+    enum SwitchMode { POTENTIAL = 0, FORCE = 1 };
+    void setSwitchMode(int mode) { if (mode != POTENTIAL && mode != FORCE) throw OpenMM::OpenMMException("VroommNonbondedForce: unknown switch mode"); switchMode = mode; }
+    int getSwitchMode() const { return switchMode; }
     double getEwaldAlpha() const { return alpha; }
     /** Target xy column width (nm); the grid uses the nearest width that tiles the box.
      *  0 (default): automatic, the cutoff for cutoffs up to 0.8 nm (one ring of neighbour columns), else 0.6. */
@@ -126,8 +142,8 @@ public:
      */
     int addGlobalParameter(const std::string& name, double defaultValue);
     int getNumGlobalParameters() const { return (int) globalNames.size(); }
-    const std::string& getGlobalParameterName(int index) const { return globalNames[index]; }
-    double getGlobalParameterDefaultValue(int index) const { return globalDefaults[index]; }
+    const std::string& getGlobalParameterName(int index) const { return globalNames[checkedIndex(index, globalNames.size(), "global parameter")]; }
+    double getGlobalParameterDefaultValue(int index) const { return globalDefaults[checkedIndex(index, globalDefaults.size(), "global parameter")]; }
     /** As NonbondedForce's: a Context created afterwards starts from this value (openmmtools sets lambda defaults this way). */
     void setGlobalParameterDefaultValue(int index, double defaultValue);
     int addParticleParameterOffset(const std::string& parameter, int particleIndex, double chargeScale);
@@ -201,7 +217,7 @@ public:
     int addHybridExclusion(int particle1, int particle2);
     bool usesHybridSoftcore() const { return hybridForm >= 0; }
     int getHybridForm() const { return hybridForm; }
-    const std::string& getHybridLambdaParameter(int k) const { return hybridLambda[k]; }   // 0 core, 1 insert, 2 delete
+    const std::string& getHybridLambdaParameter(int k) const { return hybridLambda[checkedIndex(k, 3, "hybrid lambda")]; }   // 0 core, 1 insert, 2 delete
     const std::string& getHybridAlphaParameter() const { return hybridAlphaName; }
     double getHybridAlpha() const { return hybridAlpha; }
     double getHybridSwitchingDistance() const { return hybridSwitch; }
@@ -233,6 +249,15 @@ public:
     int getPairListRebuildEvery() const { return listRebuildEvery; }
     double getPairListPruneBuffer() const { return listPruneBuffer; }
     int getPairListPruneEvery() const { return listPruneEvery; }
+    /**
+     * The conditions the fixed-interval lists were chosen for: the hottest temperature (K) and the largest step size (ps) of the
+     * run. 0 (the default, and after every setPairListParameters) means unknown: no check. When both are known and the
+     * context's FastLMI integrator is hotter (by more than 0.1%) or takes a longer step, the CUDA kernel evaluates with the strict
+     * lists' displacement trigger (exact) until the conditions return, and says so once on stderr. Other integrators are not checked.
+     */
+    void setPairListConditions(double temperature, double stepSize);
+    double getPairListTemperature() const { return listTemperature; }
+    double getPairListStepSize() const { return listStepSize; }
     bool usesPeriodicBoundaryConditions() const override { return true; }
 protected:
     OpenMM::ForceImpl* createImpl() const override;
@@ -248,6 +273,7 @@ private:
     std::vector<Offset> offsets, exceptionOffsets;
     std::vector<double> exceptionChargeProds, exceptionA, exceptionB;
     double ljFloor = 0.2, dispersionCoefficient = 0;
+    int switchMode = 0;
     std::vector<int> groupS, groupT, softTypes, intraTypes;
     std::string softLambda, softAlphaName;
     double softAlpha = 0, softSwitch = 0, intraSwitch = 0;
@@ -261,7 +287,7 @@ private:
     std::vector<double> hybridSigmaA, hybridEpsA, hybridSigmaB, hybridEpsB;
     std::vector<std::pair<int, int>> hybridExclusions;
     int listMode = Automatic, listRebuildEvery = 20, listPruneEvery = 5;
-    double listSkin = 0.3, listPruneBuffer = 0.1;
+    double listSkin = 0.3, listPruneBuffer = 0.1, listTemperature = 0, listStepSize = 0;
 };
 
 } // namespace VroommNB

@@ -169,7 +169,8 @@ template<class Real> struct P2Args {
     Real decay;        // exp(-gamma dt): the velocity's share kept over the step
     Real noise;        // sqrt(kT (1 - decay^2)): scaled by sqrt(1/m) per atom
     Real halfStep;     // dt / 2
-    unsigned step;     // the step counter value the noise is keyed on
+    unsigned step;     // the low word of the step counter value the noise is keyed on
+    unsigned stepHi;   // its high word
     unsigned seed;
 };
 
@@ -182,7 +183,7 @@ static __device__ __forceinline__ void part1_v(const ChainArgs<Real> &c, int ato
 
 template<class Real>
 static __device__ __forceinline__ typename CV<Real>::v4 part2_v(const P2Args<Real> &a, int atom, typename CV<Real>::v4 &v) {
-    return ouDrift<Real>(v, a.decay, a.noise, a.halfStep, (unsigned) atom, a.step, a.seed);
+    return ouDrift<Real>(v, a.decay, a.noise, a.halfStep, (unsigned) atom, a.step, a.stepHi, a.seed);
 }
 
 template<class Real>
@@ -214,16 +215,25 @@ static __device__ __forceinline__ void settle_block(const ChainArgs<Real> &c, co
     const int4 at = c.settleAtoms[clr];
     const int fi = wg * 2 + (lane - 30);
     const bool free_atom = lane >= 30 && fi < c.nFree;
-    // Lanes with no work run the shuffles on cluster 0's atom (in range, never stored).
+    // Lanes with no work use cluster 0's atom index only as a placeholder (never loaded or stored).
     const int atom = free_atom ? c.freeAtoms[fi] : L.k == 0 ? at.x : L.k == 1 ? at.y : at.z;
 
     Consts<Real> K;
     if constexpr (CONSTS) K = *c.settleConsts;
     // part1
-    typename CV<Real>::v4 v = loadC4(c.velm[atom], tag);
-    part1_v(c, atom, v);
-    if (v.w != 0.0f) v = round_velocity(v);   // stored by part1, loaded by settleToVelocities
-    const typename CV<Real>::v4 apos = loadPos4<Real>(c.posq, c.posqCorrection, atom);
+    // A lane with no work keeps its place in the shuffles but must not read live
+    // state (its atom index is cluster 0's, which another warp may be writing):
+    // it carries a neutral at-rest particle of unit mass at a non-degenerate
+    // position, and its results are never stored.
+    const bool work = active || free_atom;
+    typename CV<Real>::v4 v = mkC4(Real(0.0f), Real(0.0f), Real(0.0f), Real(1.0f));
+    typename CV<Real>::v4 apos = mkC4(Real(L.k == 1 ? 1.0f : 0.0f), Real(L.k == 2 ? 1.0f : 0.0f), Real(0.0f), Real(1.0f));
+    if (work) {
+        v = loadC4(c.velm[atom], tag);
+        part1_v(c, atom, v);
+        if (v.w != 0.0f) v = round_velocity(v);   // stored by part1, loaded by settleToVelocities
+        apos = loadPos4<Real>(c.posq, c.posqCorrection, atom);
+    }
     // settleToVelocities
     const typename CV<Real>::v4 v_part1 = v;
     vel<Real, CONSTS>(L, K, apos, v);
@@ -412,8 +422,9 @@ template <class Real, bool CONSTS, bool PACKED>
 __global__ void __launch_bounds__(LANES, PACKED ? NV_FUSED_MIN_BLOCKS : NV_FUSED_MIN_BLOCKS_SETTLE)
 fusedLangevinMiddleStep(const __grid_constant__ ChainArgs<Real> c) {
     const unsigned step = c.stepCount[0] + 1u;
+    const unsigned stepHi = c.stepCount[1] + (step == 0u ? 1u : 0u);   // 64-bit counter, carried
     // ==== BEGIN Langevin part 2 constants ====
-    const P2Args<Real> a{Real(c.langevinCoefficients[0]), Real(c.langevinCoefficients[1]), 0.5f * Real(c.dt[0].y), step, c.seed};
+    const P2Args<Real> a{Real(c.langevinCoefficients[0]), Real(c.langevinCoefficients[1]), 0.5f * Real(c.dt[0].y), step, stepHi, c.seed};
     // ==== END Langevin part 2 constants ====
     // The work units are the SHAKE (and packed free-atom) blocks, then the SETTLE
     // chunks. The grid is what the GPU holds resident (buildFusedLayout): block b
@@ -480,6 +491,7 @@ fusedLangevinMiddleStep(const __grid_constant__ ChainArgs<Real> c) {
         __threadfence();
         if (atomicAdd(c.doneBlocks, 1u) == gridDim.x - 1) {
             c.stepCount[0] = step;
+            c.stepCount[1] = stepHi;
             *c.doneBlocks = 0;
             *c.nextUnit = 0;
             if (HEAVY && c.nHeavy > 0) {

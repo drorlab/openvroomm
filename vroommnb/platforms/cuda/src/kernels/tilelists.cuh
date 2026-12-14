@@ -12,10 +12,12 @@ namespace {
 // Pair search for triclinic boxes (pairKernelSub's traversal, shared by pairKernel2 and buildTileLists): every image
 // ix a + iy b + iz c of every column within reach (sqrt(P.rc2)) of the chunk box, keeping columns with an index >= col
 // and, in the chunk's own column, atoms sorted after the chunk (chEnd), so each pair is found once, from the lower column
-// / sorted index. The chunk's own atoms are left to the caller. f(js, je, ix, iy, iz) gets each sorted-index range; the
+// / sorted index. The chunk's own atoms at the zero shift are left to the caller; at a nonzero shift (a sparse chunk can
+// span the box) they are included for the images on one side, (iz, iy, ix) > 0 lexicographically, so each wrapped pair
+// inside the chunk is found once: (i, j, s) and (j, i, s) are the two distinct images +-s. f(js, je, ix, iy, iz) gets each sorted-index range; the
 // column visits are dealt round-robin to the chunk's split parts. All warp-uniform.
 template<class F>
-__device__ __forceinline__ void triRanges(const Params& P, int col, int chEnd, int part, float xmin, float xmax, float ymin, float ymax,
+__device__ __forceinline__ void triRanges(const Params& P, int col, int chStart, int chEnd, int part, float xmin, float xmax, float ymin, float ymax,
                                           float zmin, float zmax, const int* __restrict__ keyStart, F&& f) {
     const float rc = sqrtf(P.rc2);
     int visit = 0;
@@ -49,7 +51,7 @@ __device__ __forceinline__ void triRanges(const Params& P, int col, int chEnd, i
                         const int colStart = keyStart[jcol * P.nzb], colEnd = keyStart[(jcol + 1) * P.nzb];
                         int js = zl <= 0.f ? colStart : keyStart[jcol * P.nzb + zbinOf(P, zl)];
                         const int je = zh >= P.L[2] ? colEnd : keyStart[jcol * P.nzb + zbinOf(P, zh) + 1];
-                        if (jcol == col) js = max(js, chEnd);
+                        if (jcol == col) js = max(js, (iz > 0 || (iz == 0 && (iy > 0 || (iy == 0 && ix > 0)))) ? chStart : chEnd);
                         if (je > js) f(js, je, ix, iy, iz);
                     }
                 }
@@ -58,13 +60,39 @@ __device__ __forceinline__ void triRanges(const Params& P, int col, int chEnd, i
     }
 }
 
+// Spill buffer for in-graph rebuilds (the host cannot retry them): tiles of a warp's list beyond its capacity go here, one
+// spill tile (up to 32 entries of one chunk) per overflowing 32-candidate batch: hdr[t] = (chunk, entries), ent[32 t ..].
+// pairKernel2's extra blocks process them. cnt (reset with each in-graph rebuild's decision) counts the tiles asked for;
+// past cap the tiles are lost and the sticky overflow counter and the host-mapped flag are raised.
+struct SpillBuf { int2* hdr = nullptr; int* ent = nullptr; int* cnt = nullptr; int cap = 0; volatile int* hostFlag = nullptr; };
+
+// One 32-candidate batch of a warp's list (all lanes): the kept entries (ballot m) go to out[cnt ..) below the capacity
+// tCap, the rest to the spill buffer; cnt advances by all of them.
+__device__ __forceinline__ void listAppend(bool keep, unsigned int m, unsigned int below, int lane, int& cnt, int* out, int tCap,
+                                           int packed, const SpillBuf& sp, int w, int* overflow) {
+    const int n = __popc(m);
+    if (keep) { const int q = cnt + __popc(m & below); if (q < tCap) out[q] = packed; }
+    if (sp.hdr && cnt + n > tCap) {
+        const int first = max(tCap - cnt, 0);   // batch rank of the first entry that does not fit
+        int t = lane == 0 ? atomicAdd(sp.cnt, 1) : 0;
+        t = __shfl_sync(0xffffffffu, t, 0);
+        if (t < sp.cap) {
+            if (keep) { const int r = __popc(m & below); if (r >= first) sp.ent[(size_t) t * 32 + r - first] = packed; }
+            if (lane == 0) sp.hdr[t] = make_int2(w, n - first);
+        }
+        else if (lane == 0) { if (overflow) atomicAdd(overflow, 1); if (sp.hostFlag) *sp.hostFlag = 1; }
+    }
+    cnt += n;
+}
+
 // Tile-list candidates (tl2's outer lists): pairKernel2's traversal (its stencil, z ranges, periodic wraps, box filter;
 // part 0 starts with the chunk's own atoms 1..), built latency-first: lane k takes stencil entry part + k * split and
 // computes its (up to three) ranges with independent loads, then the warp streams each range slot's concatenation 32
 // atoms at a time (segment of each element by binary search over the lane-held prefix sums).
 __global__ void __launch_bounds__(32 * WARPS) buildTileLists(Params P, const int2* __restrict__ chunk, const int* __restrict__ chunkCol,
         const int* __restrict__ numChunks, const int* __restrict__ keyStart, const float4* __restrict__ sPos,
-        int* __restrict__ tList, int* __restrict__ tCnt, int tCap, int* __restrict__ overflow = nullptr, const int* __restrict__ cond = nullptr) {
+        int* __restrict__ tList, int* __restrict__ tCnt, int tCap, int* __restrict__ overflow = nullptr, const int* __restrict__ cond = nullptr,
+        SpillBuf sp = SpillBuf()) {
     if (cond && !*cond) return;
     const int lane = threadIdx.x & 31, wib = threadIdx.x >> 5;
     const int wg = blockIdx.x * WARPS + wib, w = wg / P.split, part = wg - w * P.split;
@@ -94,13 +122,12 @@ __global__ void __launch_bounds__(32 * WARPS) buildTileLists(Params P, const int
                     keep = gx * gx + gy * gy + gz * gz < P.rc2;
                 }
                 const unsigned int m = __ballot_sync(0xffffffffu, keep);
-                if (keep) { const int q = cnt + __popc(m & below); if (q < tCap) out[q] = (int) (code | (unsigned int) j); }
-                cnt += __popc(m);
+                listAppend(keep, m, below, lane, cnt, out, tCap, (int) (code | (unsigned int) j), sp, w, overflow);
             }
         };
         if (part == 0) add(ch.x + 1, ch.y, 0, 0, 0);
-        triRanges(P, col, ch.y, part, xmin, xmax, ymin, ymax, zmin, zmax, keyStart, add);
-        if (lane == 0) { tCnt[wg] = cnt <= tCap ? cnt : -1; if (overflow && cnt > tCap) atomicAdd(overflow, 1); }
+        triRanges(P, col, ch.x, ch.y, part, xmin, xmax, ymin, ymax, zmin, zmax, keyStart, add);
+        if (lane == 0) { tCnt[wg] = cnt <= tCap ? cnt : sp.hdr ? tCap : -1; if (!sp.hdr && overflow && cnt > tCap) atomicAdd(overflow, 1); }
         return;
     }
     int sa[3] = {0, 0, 0}, sl[3] = {0, 0, 0};
@@ -167,11 +194,10 @@ __global__ void __launch_bounds__(32 * WARPS) buildTileLists(Params P, const int
                 keep = gx * gx + gy * gy + gz * gz < P.rc2;
             }
             const unsigned int m = __ballot_sync(0xffffffffu, keep);
-            if (keep) { const int q = cnt + __popc(m & below); if (q < tCap) out[q] = (int) ((gc << SHIFT_BITS) | (unsigned int) j); }
-            cnt += __popc(m);
+            listAppend(keep, m, below, lane, cnt, out, tCap, (int) ((gc << SHIFT_BITS) | (unsigned int) j), sp, w, overflow);
         }
     }
-    if (lane == 0) { tCnt[wg] = cnt <= tCap ? cnt : -1; if (overflow && cnt > tCap) atomicAdd(overflow, 1); }
+    if (lane == 0) { tCnt[wg] = cnt <= tCap ? cnt : sp.hdr ? tCap : -1; if (!sp.hdr && overflow && cnt > tCap) atomicAdd(overflow, 1); }
 }
 
 // Two-level tile lists (VROOMMNB_ALGO=tl2): the outer list (buildTileLists at cutoff + skin, positions frozen in sorted
@@ -235,7 +261,7 @@ __global__ void clGather(Params P, const float4* __restrict__ posq, const int* _
 }
 
 // tl2 guaranteed mode. ctl: [0] prune now, [1] rebuild now, [2] rebuild requested by the host, [3] block counter,
-// [4] sticky list overflow, [5] rebuilds, [6] prunes (statistics).
+// [4] sticky list overflow, [5] rebuilds, [6] prunes (statistics), [7] jump flag, [8] spill tiles (reset by a rebuild's decision).
 __device__ __forceinline__ void top2(float& a1, float& a2, float b1, float b2) {
     const float hi = fmaxf(a1, b1), lo = fmaxf(fminf(a1, b1), fmaxf(a2, b2)); a1 = hi; a2 = lo;
 }
@@ -289,8 +315,47 @@ __global__ void __launch_bounds__(256) tl2Gather(Params P, const float4* __restr
         const int build = (r.z + r.w > skinOut) || ctl[2];
         const int prune = r.x + r.y > skinIn;
         ctl[1] = build; ctl[0] = prune; ctl[2] = 0; ctl[3] = 0;
+        if (build) ctl[8] = 0;   // spill tiles of the lists being replaced
         ctl[5] += build; ctl[6] += prune | build;
     }
+}
+
+
+// Jump detector for fixed-interval lists (prototype). One test per evaluation: an atom whose position differs from the
+// previous evaluation's (the gathered cpos, still in the buffer) by more than thr moved farther than any integrator step
+// can move it: positions were replaced from outside, so the device rebuilds (ctl[1]) and prunes (ctl[0]) this step, as in
+// the strict mode. FUSED: also the gather of clGather (overwrites cpos); otherwise run before clGather. The last block to
+// finish decides. STICKY: only records a jump in ctl[2] (a rebuild request the next non-sticky run acts on).
+template <bool FUSED, bool STICKY>
+__global__ void __launch_bounds__(256) jumpDetect(Params P, const float4* __restrict__ posq, const int* __restrict__ sInt,
+        const int* __restrict__ atomIndex, const float* __restrict__ charge, const float4* __restrict__ off, float4* __restrict__ cpos,
+        int* __restrict__ ctl, float thr2) {
+    __shared__ bool last;
+    const int s = blockIdx.x * blockDim.x + threadIdx.x;
+    int bad = 0;
+    if (s < P.n) {
+        const int i = sInt[s];
+        const float4 p = posq[i], o = off[s], rb = cpos[s];
+        const float4 c = make_float4(p.x + o.x, p.y + o.y, p.z + o.z, charge[atomIndex[i]]);
+        if (FUSED) cpos[s] = c;
+        const float dx = c.x - rb.x, dy = c.y - rb.y, dz = c.z - rb.z;
+        bad = !(dx * dx + dy * dy + dz * dz <= thr2);   // a NaN counts as a jump
+    }
+    const int any = __syncthreads_or(bad);
+    if (threadIdx.x == 0) {
+        if (any) atomicOr(&ctl[7], 1);
+        __threadfence();
+        last = atomicAdd(&ctl[3], 1) == (int) gridDim.x - 1;
+    }
+    __syncthreads();
+    if (!last || threadIdx.x) return;
+    __threadfence();
+    const int jump = atomicExch(&ctl[7], 0);
+    if (STICKY) { ctl[2] |= jump; ctl[3] = 0; return; }   // before a scheduled prune (its gather overwrites cpos): leave the decision to the step's trigger
+    const int build = jump || ctl[2];
+    ctl[1] = build; ctl[0] = build; ctl[2] = 0; ctl[3] = 0;
+    if (build) ctl[8] = 0;   // spill tiles of the lists being replaced
+    ctl[5] += build; ctl[6] += build;
 }
 
 // After a sort (rebuild): image offsets, the reference positions of the rebuild, and this step's positions in the new order.

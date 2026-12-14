@@ -31,23 +31,38 @@ __global__ void flushSorted(int n, int stride, float* __restrict__ sf, const int
 // Either way the chunk's own atoms 1.. lead part 0's first tile, whose diagonal test counts each pair once.
 // TRI: the per-step search over triRanges' images (triclinic boxes); a template flag so the rectangular kernels carry no
 // trace of it (a runtime branch cost the receptor's per-step search 5%).
-template<bool ENERGY, bool LR, bool SW, bool LIST, bool TRI = false>
-__global__ void __launch_bounds__(32 * WARPS, CP_MINBLOCKS) pairKernel2(Params P,
+// SPILL (LIST only, a compile-time property so that the main path carries no trace of it): the warps of the extra blocks past
+// mainBlocks, which process the spill tiles of the in-graph rebuilds (SpillBuf) instead of a list: tile k of the buffer
+// is one 32-j tile of chunk hdr[k].x with hdr[k].y entries, warp-strided over the tiles.
+template<bool ENERGY, bool LR, int SWM, bool LIST, bool TRI, bool SPILL>
+__device__ __forceinline__ void pairKernel2Body(Params P,
         const int2* __restrict__ chunk, const int* __restrict__ chunkCol, const int* __restrict__ numChunks,
         const int* __restrict__ keyStart, const float4* __restrict__ sPos, const int* __restrict__ sType,
         const int* __restrict__ sInt, const float2* __restrict__ abTable,
         unsigned long long* __restrict__ force, float* __restrict__ sforce, double* __restrict__ energy,
-        int* __restrict__ tList, int* __restrict__ tCnt, int tCap) {
+        int* __restrict__ tList, int* __restrict__ tCnt, int tCap, const SpillBuf& sp, int mainBlocks) {
     constexpr int NI = 2, G = IC / NI;
     __shared__ int ring[WARPS][64];
     // abTable is the force-scaled LJ table (12 C12, 6 C6), copied to shared memory (dynamic, nt^2 float2): a 32-bit
     // shared load per pair instead of 64-bit address arithmetic and a global load
     extern __shared__ float2 sAB[];
+    int nSpill = 0;
+    if (SPILL) { nSpill = min(*sp.cnt, sp.cap); if (nSpill == 0) return; }   // none: exit before any work
     for (int t = threadIdx.x; t < P.nt * P.nt; t += blockDim.x) sAB[t] = abTable[t];
     __syncthreads();
     const int lane = threadIdx.x & 31, wib = threadIdx.x >> 5;
-    const int wg = blockIdx.x * WARPS + wib, w = wg / P.split, part = wg - w * P.split;
-    if (w >= *numChunks) return;
+    // one work item per warp, except for a spill block's warps (a loop over the spill tiles)
+    int item = SPILL ? ((int) blockIdx.x - mainBlocks) * WARPS + wib : blockIdx.x * WARPS + wib;
+    const int itemStride = SPILL ? ((int) gridDim.x - mainBlocks) * WARPS : 1;
+    for (;; item += itemStride) {
+    int wg = item, w = 0, part = 0, spillCnt = 0;
+    if (SPILL) {
+        if (item >= nSpill) return;
+        const int2 hd = sp.hdr[item];
+        w = hd.x; spillCnt = hd.y;
+    }
+    else { w = wg / P.split; part = wg - w * P.split; }
+    if (w >= *numChunks) { if (SPILL) continue; return; }
     const int2 ch = chunk[w];
     const int q = lane & (G - 1), grp = lane & ~(G - 1);
     float4 pa[NI]; const float2* row[NI]; bool va[NI]; float3 fa[NI];
@@ -67,15 +82,16 @@ __global__ void __launch_bounds__(32 * WARPS, CP_MINBLOCKS) pairKernel2(Params P
     // slow on GPUs with 1/64-rate FP64, and energies are computed on every step by e.g. ATMForce and MC barostats)
     double e = 0;
     float et = 0;
+    const unsigned int rcBits = rcLimit(P);
     // one pair: i = pi (row), j = pr; adds to fi and fj
     auto pair = [&](const float4& pi, const float2* __restrict__ row, bool ok, const float4& pr, int tr,
                     float3& fi, float& fjx, float& fjy, float& fjz) {
         const float ddx = pi.x - pr.x, ddy = pi.y - pr.y, ddz = pi.z - pr.z;
         const float r2 = ddx * ddx + ddy * ddy + ddz * ddz;
-        if (ok && r2 < P.rc2) {
+        if (ok && inRange(r2, rcBits)) {   // 0 < r2 < rc2 (r2 = 0: coincident sites, handled by exceptions.cuh when excluded)
             const float invR = rsqrtf(r2), r = r2 * invR, invR2 = invR * invR;
             float elj, flj;
-            ljTermScaled<SW, ENERGY>(P, row[tr], r, invR, invR2, elj, flj);
+            ljTermScaled<SWM, ENERGY>(P, row[tr], (int) (row - sAB) + tr, r, invR, invR2, elj, flj);
             const float qq = P.k * pi.w * pr.w;
             float ec, fr;
             if (LR) {
@@ -170,7 +186,7 @@ __global__ void __launch_bounds__(32 * WARPS, CP_MINBLOCKS) pairKernel2(Params P
     };
     if (!LIST && TRI) {   // triclinic: the chunk's own atoms 1.. first (the diagonal tile), then every image's columns
         if (part == 0) { selfPend = ch.y - ch.x - 1; candidates(ch.x + 1, ch.y, 0, 0, 0); }
-        triRanges(P, col, ch.y, part, xmin, xmax, ymin, ymax, zmin, zmax, keyStart, candidates);
+        triRanges(P, col, ch.x, ch.y, part, xmin, xmax, ymin, ymax, zmin, zmax, keyStart, candidates);
         if (tail > head) flush(tail - head);
     }
     else if (!LIST) {
@@ -209,8 +225,8 @@ __global__ void __launch_bounds__(32 * WARPS, CP_MINBLOCKS) pairKernel2(Params P
     if (tail > head) flush(tail - head);
     }
     else {   // the list in tiles of 32; part 0's starts with the chunk's own atoms 1..
-        const int cnt = tCnt[wg], selfN = part == 0 ? ch.y - ch.x - 1 : 0;
-        const int* lst = tList + (size_t) wg * tCap;
+        const int cnt = SPILL ? spillCnt : tCnt[wg], selfN = part == 0 && !SPILL ? ch.y - ch.x - 1 : 0;
+        const int* lst = SPILL ? sp.ent + (size_t) item * 32 : tList + (size_t) wg * tCap;
         for (int t0 = 0; t0 < cnt; t0 += 32) {
             const bool v = t0 + lane < cnt;
             float4 pr = make_float4(1e30f, 1e30f, 1e30f, 0);
@@ -240,6 +256,24 @@ __global__ void __launch_bounds__(32 * WARPS, CP_MINBLOCKS) pairKernel2(Params P
         for (int o = 16; o; o >>= 1) e += __shfl_xor_sync(0xffffffffu, e, o);
         if (lane == 0) atomicAdd(energy, e);
     }
+    if (!SPILL) break;
+    }
+}
+
+template<bool ENERGY, bool LR, int SWM, bool LIST, bool TRI = false>
+__global__ void __launch_bounds__(32 * WARPS, CP_MINBLOCKS) pairKernel2(Params P,
+        const int2* __restrict__ chunk, const int* __restrict__ chunkCol, const int* __restrict__ numChunks,
+        const int* __restrict__ keyStart, const float4* __restrict__ sPos, const int* __restrict__ sType,
+        const int* __restrict__ sInt, const float2* __restrict__ abTable,
+        unsigned long long* __restrict__ force, float* __restrict__ sforce, double* __restrict__ energy,
+        int* __restrict__ tList, int* __restrict__ tCnt, int tCap,
+        SpillBuf sp = SpillBuf(), int mainBlocks = 0) {
+    if (LIST && sp.hdr && (int) blockIdx.x >= mainBlocks)
+        pairKernel2Body<ENERGY, LR, SWM, LIST, TRI, LIST>(P, chunk, chunkCol, numChunks, keyStart, sPos, sType, sInt, abTable, force, sforce,
+                                                          energy, tList, tCnt, tCap, sp, mainBlocks);
+    else
+        pairKernel2Body<ENERGY, LR, SWM, LIST, TRI, false>(P, chunk, chunkCol, numChunks, keyStart, sPos, sType, sInt, abTable, force, sforce,
+                                                           energy, tList, tCnt, tCap, sp, mainBlocks);
 }
 
 // Sub-chunk variant (more than 64 LJ types, or VROOMMNB_SUBCHUNK=1): the 16-atom chunk is two 8-atom sub-chunks, one per
@@ -289,10 +323,10 @@ __global__ void __launch_bounds__(32 * WARPS, CP_MINBLOCKS) pairKernelSub(Params
             const int jl = (il + kk) & 7;
             const float ddx = pi.x - pr.x, ddy = pi.y - pr.y, ddz = pi.z - pr.z;
             const float r2 = ddx * ddx + ddy * ddy + ddz * ddz;
-            if (iValid && r2 < P.rc2 && (!diag || jl > il)) {
+            if (iValid && inRange(r2, rcLimit(P)) && (!diag || jl > il)) {   // r2 = 0: coincident sites (exceptions.cuh)
                 const float invR = rsqrtf(r2), r = r2 * invR, invR2 = invR * invR;
                 float elj, flj;
-                ljTerm(P, __ldg(&abRow[tr]), r, invR, invR2, elj, flj);
+                ljTerm<ENERGY>(P, __ldg(&abRow[tr]), ti * P.nt + tr, r, invR, invR2, elj, flj);
                 const float qq = P.k * pi.w * pr.w;
                 float ec, fr;
                 if (LR) {
@@ -392,7 +426,8 @@ __global__ void __launch_bounds__(32 * WARPS, CP_MINBLOCKS) pairKernelSub(Params
     // the column windows of the b and c images are offset in x (and y).
     if (part == 0) {
         // pairs inside each sub-chunk (first group of each half), then sub-chunk 1 -> queue 0
-        tile(copy ? make_float4(1e30f, 1e30f, 1e30f, 0) : pi, ti, iIdx, iValid && !copy, true);
+        // invalid slots enter the rotation far away (their pi is zero), or real atoms near the origin pair with them
+        tile((copy || !iValid) ? make_float4(1e30f, 1e30f, 1e30f, 0) : pi, ti, iIdx, iValid && !copy, true);
         const int jb = ch.x + 8 + lane;
         push(lane < 8 && jb < ch.y, false, (imageCode(0, 0, 0) << SHIFT_BITS) | (unsigned int) jb);
         drain(false);
@@ -431,7 +466,7 @@ __global__ void __launch_bounds__(32 * WARPS, CP_MINBLOCKS) pairKernelSub(Params
                             const int colStart = keyStart[jcol * P.nzb], colEnd = keyStart[(jcol + 1) * P.nzb];
                             int js = zl <= 0.f ? colStart : keyStart[jcol * P.nzb + zbinOf(P, zl)];
                             const int je = zh >= P.L[2] ? colEnd : keyStart[jcol * P.nzb + zbinOf(P, zh) + 1];
-                            if (jcol == col) js = max(js, ch.y);
+                            if (jcol == col) js = max(js, (iz > 0 || (iz == 0 && (iy > 0 || (iy == 0 && ix > 0)))) ? ch.x : ch.y);   // as triRanges
                             if (je > js) candidates(js, je, ix, iy, iz);
                         }
                     }

@@ -7,7 +7,7 @@ import openmm
 from . import ljfit
 from .alchemical import absorb_alchemical
 from .vroommnb_swig import VroommNonbondedForce
-from .limits import LJ_E_CAP, ONE_4PI_EPS0
+from .limits import ONE_4PI_EPS0, lj_cap, lj_cap_point, lj_switched
 from .lj import UnsupportedSystem, lj_tables
 
 
@@ -50,6 +50,8 @@ def _box_vectors(box):
         return [[float(box[0]), 0.0, 0.0], [0.0, float(box[1]), 0.0], [0.0, 0.0, float(box[2])]]
     vecs = [[float(x) for x in v] for v in box]
     (ax, ay, az), (bx, by, bz), (cx, cy, cz) = vecs
+    if not all(math.isfinite(x) for v in vecs for x in v) or min(ax, by, cz) <= 0:
+        raise ValueError("box vectors must be finite with positive diagonal lengths")
     if not (ay == az == bz == 0 and abs(bx) <= 0.5 * ax + 1e-9 and abs(cx) <= 0.5 * ax + 1e-9 and abs(cy) <= 0.5 * by + 1e-9):
         raise ValueError("box vectors must be in OpenMM's reduced form")
     return vecs
@@ -57,6 +59,8 @@ def _box_vectors(box):
 
 def _smooth_size(n):
     """Smallest m >= n whose prime factors are all <= 7 (fast cuFFT sizes)."""
+    if n < 1:
+        raise ValueError(f"grid size {n} must be positive")
     m = n
     while True:
         k = m
@@ -92,6 +96,8 @@ def _prolate_setup(force, cutoff, default_box, c, spacing, order, poly_terms, bo
     if order not in _RC_OVER_H:
         raise ValueError("B-spline order must be 4, 5 or 6")
     spacing = cutoff / _RC_OVER_H[order] if spacing is None else spacing
+    if not (math.isfinite(spacing) and spacing > 0):
+        raise ValueError(f"grid spacing {spacing} must be finite and positive")
     if influence is None:
         influence = "averaged" if order % 2 else "spme"
     lengths = [math.sqrt(sum(x * x for x in v)) for v in vecs]
@@ -158,6 +164,11 @@ def _nonbonded_force(system):
     nb = system.getForce(nbs[0])
     if nb.getNonbondedMethod() not in (openmm.NonbondedForce.PME, openmm.NonbondedForce.Ewald):
         raise UnsupportedSystem("PME or Ewald required")
+    if not nb.getIncludeDirectSpace():
+        raise UnsupportedSystem("NonbondedForce with setIncludeDirectSpace(False) is not supported")
+    if nb.getReciprocalSpaceForceGroup() not in (-1, nb.getForceGroup()):
+        raise UnsupportedSystem("NonbondedForce with a reciprocal-space force group different from its own group is not "
+                                "supported (VroommNonbondedForce computes both in one group)")
     return nbs[0], nb
 
 
@@ -167,6 +178,7 @@ def _build_force(system, nb, lj, alpha, column_width):
     from openmm import unit
     n = system.getNumParticles()
     force = VroommNonbondedForce(lj.cutoff, lj.switch, alpha if alpha is not None else 0.0)
+    force.setSwitchMode(lj.switch_mode)
     force.setColumnWidth(column_width)
     force.setTypeTable(lj.num_types, lj.A, lj.B)
     force.setDispersionCoefficient(lj.dispersion)
@@ -190,22 +202,31 @@ def _add_charge_offsets(force, nb):
             force.addParticleParameterOffset(pname, i, cs)
 
 
-def _rigid_water_drops(system, nb, lj, q):
+def _rigid_water_drops(system, nb, lj, q, keep=()):
     """skip_rigid_water: {exception index: distance} of the exceptions to leave out, and the constant energy they would
-    add: KE (cp - qq)/r - capped LJ (the pair kernel's terms, all at r < switch)."""
+    add: KE (cp - qq)/r - the pair kernel's LJ at that distance (switched, then capped as the kernel does). keep: exception
+    indices that must stay (a folded 1-4 LJ term needs them). Refused when a rigid distance reaches the cutoff (the pair
+    kernel's Coulomb then is not qq/r) or the exception has LJ."""
     from openmm import unit
     dropped = {}
     for k, r in _rigid_water_exceptions(system, nb):
+        if k in keep:
+            continue
         if nb.getExceptionParameters(k)[4].value_in_unit(unit.kilojoule_per_mole) != 0:
             raise UnsupportedSystem("a rigid-water exception has LJ (skip_rigid_water)")
+        if r >= lj.cutoff:
+            raise UnsupportedSystem(f"a rigid-water distance ({r:.3f} nm) is not below the cutoff (skip_rigid_water)")
         dropped[k] = r
     e_const = 0.0
     nt, A, B, types = lj.num_types, lj.A, lj.B, lj.types
     for k, r in dropped.items():
         i, j, cp = nb.getExceptionParameters(k)[:3]
         a = types[i] * nt + types[j]
-        elj = A[a] / r ** 12 - B[a] / r ** 6
-        e_const += ONE_4PI_EPS0 * (cp.value_in_unit(unit.elementary_charge**2) - q[i] * q[j]) / r - max(-LJ_E_CAP, min(LJ_E_CAP, elj))
+        # the pair kernel's switched LJ, capped as the kernels do
+        fsw = bool(lj.switch_mode)
+        elj, fr = lj_switched(A[a], B[a], r, lj.cutoff, lj.switch, fsw)
+        elj = float(lj_cap(elj, fr, r, *lj_cap_point(A[a], B[a], lj.cutoff, lj.switch, fsw))[0])
+        e_const += ONE_4PI_EPS0 * (cp.value_in_unit(unit.elementary_charge**2) - q[i] * q[j]) / r - elj
     return dropped, e_const
 
 
@@ -232,21 +253,87 @@ def _add_exceptions(force, nb, dropped):
     return old_index
 
 
-def _fold_14(system, nb, force, old_index):
-    """1-4 LJ bond forces (CHARMM-GUI, GROMACS) -> exception LJ. Returns the folded forces' indices."""
-    exc_index = {tuple(sorted(nb.getExceptionParameters(k)[:2])): k for k in range(nb.getNumExceptions())}
-    folded = []
-    for fi, terms in ljfit.fold_14_bonds(system, exc_index):
+def _components(system, skip_forces=()):
+    """Partition of the particles into molecules as OpenMM's Context finds them (connected through constraints, virtual
+    sites and the particle groups of bonded forces), ignoring the forces at the indices in skip_forces."""
+    n = system.getNumParticles()
+    parent = list(range(n))
+    def find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]; a = parent[a]
+        return a
+    def join(group):
+        group = list(group)
+        for a in group[1:]:
+            ra, rb = find(group[0]), find(a)
+            if ra != rb: parent[ra] = rb
+    for k in range(system.getNumConstraints()):
+        join(system.getConstraintParameters(k)[:2])
+    for i in range(n):
+        if system.isVirtualSite(i):
+            vs = system.getVirtualSite(i)
+            join([i] + [vs.getParticle(p) for p in range(vs.getNumParticles())])
+    O = openmm
+    simple = {O.HarmonicBondForce: ("getNumBonds", "getBondParameters", 2), O.CustomBondForce: ("getNumBonds", "getBondParameters", 2),
+              O.HarmonicAngleForce: ("getNumAngles", "getAngleParameters", 3), O.CustomAngleForce: ("getNumAngles", "getAngleParameters", 3),
+              O.PeriodicTorsionForce: ("getNumTorsions", "getTorsionParameters", 4), O.RBTorsionForce: ("getNumTorsions", "getTorsionParameters", 4),
+              O.CustomTorsionForce: ("getNumTorsions", "getTorsionParameters", 4)}
+    for fi, f in enumerate(system.getForces()):
+        if fi in skip_forces:
+            continue
+        for cls, (num, get, k) in simple.items():
+            if isinstance(f, cls):
+                for b in range(getattr(f, num)()):
+                    join(getattr(f, get)(b)[:k])
+                break
+        else:
+            if isinstance(f, O.CustomCompoundBondForce):
+                for b in range(f.getNumBonds()):
+                    join(f.getBondParameters(b)[0])
+            elif isinstance(f, O.CMAPTorsionForce):
+                for b in range(f.getNumTorsions()):
+                    join(f.getTorsionParameters(b)[1:9])
+            elif isinstance(f, O.CustomCentroidBondForce):
+                for b in range(f.getNumBonds()):
+                    join(p for g in f.getBondParameters(b)[0] for p in f.getGroupParameters(g)[0])
+            elif isinstance(f, O.CustomHbondForce):
+                for b in range(f.getNumAcceptors()):
+                    join([x for x in f.getAcceptorParameters(b)[:3] if x >= 0])
+                for b in range(f.getNumDonors()):
+                    join([x for x in f.getDonorParameters(b)[:3] if x >= 0])
+    groups = {}
+    for i in range(n):
+        groups.setdefault(find(i), []).append(i)
+    return frozenset(frozenset(g) for g in groups.values())
+
+
+def foldable_14(system, exc_index, refused=None):
+    """ljfit.fold_14_bonds, minus the forces whose removal would change the molecules (the bond they hold is then the
+    only link between fragments: they stay in OpenMM). Returns [(force index, terms)]."""
+    cands = ljfit.fold_14_bonds(system, exc_index, refused)
+    if not cands:
+        return []
+    whole = _components(system)
+    out, removed = [], set()
+    for fi, terms in cands:
+        if _components(system, removed | {fi}) == whole:
+            out.append((fi, terms)); removed.add(fi)
+    return out
+
+
+def _fold_14(system, nb, force, old_index, folds):
+    """1-4 LJ bond forces (CHARMM-GUI, GROMACS) -> exception LJ (folds from foldable_14). Returns the forces' indices."""
+    for fi, terms in folds:
         for k, a12, b6 in terms:
             force.addExceptionLJ(old_index[k], a12, b6)
-        folded.append(fi)
-    return folded
+    return [fi for fi, _ in folds]
 
 
 def _add_constant(system, e_const, group):
-    """A constant energy in the given force group: a one-term CustomBondForce with no force."""
-    const = openmm.CustomBondForce(repr(e_const))
-    const.addBond(0, 1 if system.getNumParticles() > 1 else 0)
+    """A constant energy in the given force group: a one-particle CustomExternalForce with no force (it joins no
+    particles, so the System's molecules are unchanged)."""
+    const = openmm.CustomExternalForce(repr(e_const))
+    const.addParticle(0, [])
     const.setForceGroup(group)
     system.addForce(const)
 
@@ -257,9 +344,24 @@ def _convert(system, column_width, alpha=None, prolate=None, info=None, fold_14=
     correction). Besides plain systems this handles the usual alchemical (FEP) layout:
     NonbondedForce particle/exception charge offsets driven by global parameters, the LJ-table
     force restricted to one interaction group (S, S) -- atoms outside S get an LJ-free type -- and
-    soft-core / intramolecular LJ CustomNonbondedForces (absorbed if recognized, else left in the System)."""
+    soft-core / intramolecular LJ CustomNonbondedForces (absorbed if recognized, else left in the System).
+    Atomic: a refusal (or any error) leaves the System's forces as they were."""
+    backup = openmm.XmlSerializer.serialize(system)
+    try:
+        return _convert_unguarded(system, column_width, alpha, prolate, info, fold_14, skip_rigid_water)
+    except BaseException:
+        saved = openmm.XmlSerializer.deserialize(backup)
+        for i in reversed(range(system.getNumForces())):
+            system.removeForce(i)
+        for f in saved.getForces():
+            system.addForce(openmm.XmlSerializer.clone(f))
+        raise
+
+
+def _convert_unguarded(system, column_width, alpha, prolate, info, fold_14, skip_rigid_water):
     from openmm import unit
     nb_index, nb = _nonbonded_force(system)
+    molecules = _components(system)
     lj = lj_tables(system, nb)
     if abs(nb.getCutoffDistance().value_in_unit(unit.nanometer) - lj.cutoff) >= 1e-9:
         raise UnsupportedSystem("the LJ force's cutoff differs from the NonbondedForce's")
@@ -268,10 +370,13 @@ def _convert(system, column_width, alpha=None, prolate=None, info=None, fold_14=
     if prolate is not None:
         box = [[x for x in v.value_in_unit(unit.nanometer)] for v in system.getDefaultPeriodicBoxVectors()]
         info.update(_prolate_setup(force, lj.cutoff, box, **prolate))
-    dropped, e_const = _rigid_water_drops(system, nb, lj, q) if skip_rigid_water else ({}, 0.0)
+    exc_index = {tuple(sorted(nb.getExceptionParameters(k)[:2])): k for k in range(nb.getNumExceptions())}
+    folds = foldable_14(system, exc_index) if fold_14 else []
+    keep = {k for _, terms in folds for k, _, _ in terms}   # folded LJ lands on these exceptions
+    dropped, e_const = _rigid_water_drops(system, nb, lj, q, keep) if skip_rigid_water else ({}, 0.0)
     old_index = _add_exceptions(force, nb, dropped)
     force.setForceGroup(nb.getForceGroup())
-    folded = _fold_14(system, nb, force, old_index) if fold_14 else []
+    folded = _fold_14(system, nb, force, old_index, folds)
     alch = absorb_alchemical(system, force, lj.cutoff, lj.force_index)
     if info is not None:
         info["alchemical_forces_absorbed"] = len(alch)
@@ -289,4 +394,6 @@ def _convert(system, column_width, alpha=None, prolate=None, info=None, fold_14=
     for i in sorted(drop, reverse=True):
         system.removeForce(i)
     system.addForce(force)
+    if _components(system) != molecules:
+        raise UnsupportedSystem("the conversion would change the System's molecules (connectivity)")
     return system

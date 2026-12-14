@@ -24,7 +24,7 @@ simulation = Simulation(pdb.topology, system, integrator, Platform.getPlatformBy
 simulation.context.setPeriodicBoxVectors(*state.getPeriodicBoxVectors())
 simulation.context.setPositions(state.getPositions())
 simulation.context.setVelocities(state.getVelocities())
-simulation.reporters.append(DCDReporter("gpcr.dcd", 2500))
+simulation.reporters.append(DCDReporter("gpcr_stock.dcd" if "--stock" in sys.argv else "gpcr.dcd", 2500))
 simulation.reporters.append(StateDataReporter(sys.stdout, 1000, step=True, potentialEnergy=True, temperature=True,
                                               speed=True))
 simulation.step(10000)

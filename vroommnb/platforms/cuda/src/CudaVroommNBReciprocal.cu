@@ -1,6 +1,7 @@
 // VroommNonbondedForce reciprocal space (setReciprocalSpace): setup, the influence function and the per-evaluation mesh
 // sequence (spread, FFT, convolve, inverse FFT, gather). Kernels: kernels/mesh.cuh.
 #include "CudaVroommNBKernel.hpp"
+#include <climits>
 #include "CudaContext.h"
 #include "kernels/common.cuh"
 #include "kernels/mesh.cuh"
@@ -8,6 +9,12 @@
 // Reciprocal space (setReciprocalSpace): grid buffers, mesh-kernel shared-memory limits, cuFFT plans, the PME stream.
 void CudaCalcVroommNonbondedForceKernel::initReciprocal(const VroommNonbondedForce& force) {
     force.getReciprocalGrid(gx, gy, gz, order);
+    // gridCoords clamps fractional positions to [-2n + 8, 3n - 8] (a guard against non-finite positions); that range holds
+    // every real position of a reduced box only from 11 points per side on (a box this small is refused anyway)
+    if (min(gx, min(gy, gz)) < 11)
+        throw OpenMM::OpenMMException("VroommNonbondedForce: the CUDA mesh needs at least 11 points per side");
+    if ((size_t) gx * gy * gz > (size_t) INT_MAX)
+        throw OpenMM::OpenMMException("VroommNonbondedForce: mesh too large");
     influence = force.getReciprocalInfluence();
     if (const char* e = getenv("VROOMMNB_PME_SLAB")) slabWidth = atof(e);
     if (const char* e = getenv("VROOMMNB_MESH_V")) meshVariant = atoi(e);
@@ -15,6 +22,12 @@ void CudaCalcVroommNonbondedForceKernel::initReciprocal(const VroommNonbondedFor
     if (const char* e = getenv("VROOMMNB_MESH_AUTOSLAB")) meshAutoSlab = atoi(e) != 0;
     if (const char* e = getenv("VROOMMNB_MESH_CG")) meshCG = min(2, max(1, atoi(e)));
     if (const char* e = getenv("VROOMMNB_MESH_TBG")) meshTBG = atoi(e);
+    // tuning overrides: whole warps only (the tile loops stride by warps), and a positive slab width
+    for (int* tb : {&meshTBS, &meshTBG})
+        if (*tb < 32 || *tb > 1024 || *tb % 32 != 0)
+            throw OpenMM::OpenMMException("VroommNonbondedForce: VROOMMNB_MESH_TBS / VROOMMNB_MESH_TBG must be a multiple of 32 in [32, 1024]");
+    if (!(slabWidth > 0))
+        throw OpenMM::OpenMMException("VroommNonbondedForce: VROOMMNB_PME_SLAB must be positive");
     dk = force.getReciprocalDk();
     tableH = force.getReciprocalH();
     sumQ = sumQ2 = 0;
@@ -41,7 +54,9 @@ void CudaCalcVroommNonbondedForceKernel::initReciprocal(const VroommNonbondedFor
     CKF(cufftPlan3d(&planR2C, gx, gy, gz, CUFFT_R2C));
     CKF(cufftPlan3d(&planC2R, gx, gy, gz, CUFFT_C2R));
     plansMade = true;
-    if (const char* e = getenv("VROOMMNB_PME_OVERLAP")) overlapPme = atoi(e) != 0;
+    // VROOMMNB_PME_OVERLAP: 0 = mesh on the main stream; 1 (default) = beside the pair kernel, also inside CUDA graphs;
+    // 2 = beside it only in eager launches (see overlapInGraph in CudaVroommNBKernel.hpp: for many processes time-sliced on one GPU)
+    if (const char* e = getenv("VROOMMNB_PME_OVERLAP")) { overlapPme = atoi(e) != 0; overlapInGraph = atoi(e) == 1; }
     if (overlapPme) {   // reciprocal space runs beside the pair kernel
         int lo, hi;
         CKC(cudaDeviceGetStreamPriorityRange(&lo, &hi));
